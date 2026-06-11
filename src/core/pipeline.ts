@@ -176,9 +176,13 @@ export async function runExport(
       if (outcome.status === "fulfilled") {
         results.push(outcome.value);
       } else {
-        // exportFile only rejects on cancellation (step failures are captured in
-        // FileResult.errors). If we get here without signal.aborted, it's either
-        // a late cancellation or a genuine bug — rethrow either way.
+        // exportFile rejects on exactly two fatal classes: cancellation, and a
+        // disk-full CliError(2) (phase 10 — ENOSPC/EDQUOT is not per-file
+        // recoverable). Ordinary step failures are captured in FileResult.errors
+        // and never reject. We waited for `restLane` (allSettled) before reaching
+        // here, so every OTHER file's in-flight work has already drained. Re-throw
+        // a cancellation as CancelledError; re-throw a disk-full CliError(2) (or
+        // any genuine bug) unchanged so its exit code/message survives.
         const reason = outcome.reason;
         if (isAbortError(reason) || reason instanceof CancelledError) {
           throw reason instanceof CancelledError

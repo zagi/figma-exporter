@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { FileResult, PlannedFile } from "../src/types.js";
 import {
   type ClackLike,
+  estimateRun,
   formatDuration,
   formatSummaryTable,
   PlainReporter,
@@ -98,6 +99,76 @@ describe("formatSummaryTable", () => {
 
   it("renders nothing for an empty result set", () => {
     expect(formatSummaryTable([])).toBe("");
+  });
+
+  it("uses wall-clock duration for the totals line when wallMs is supplied", () => {
+    // The per-file durations sum to 2.4s; wallMs overrides that with 1.5s.
+    const table = formatSummaryTable(MIXED, { wallMs: 1500 });
+    expect(table).toContain(
+      "6 exported, 3 up-to-date, 1 skipped, 2 failed · 1.5s",
+    );
+    // The summed-duration figure must NOT appear.
+    expect(table).not.toContain("· 2.4s");
+  });
+
+  it("falls back to summed per-file durations when wallMs is absent", () => {
+    const table = formatSummaryTable(MIXED);
+    expect(table).toContain("· 2.4s");
+  });
+});
+
+describe("estimateRun", () => {
+  const baseOpts = {
+    rpm: 10,
+    fig: false,
+    meta: true,
+    thumbnail: true,
+    json: true,
+    pdf: true,
+    assets: true,
+  };
+
+  it("counts 4 rate-limited calls/file (meta+json+pdf+assets), not thumbnail", () => {
+    // 3 files × 4 calls = 12 calls at 10/min = 1.2 min.
+    const s = estimateRun(3, baseOpts);
+    expect(s).toBe("~12 API calls at 10/min ≈ 1.2 min");
+  });
+
+  it("excludes disabled kinds from the call count", () => {
+    // Only meta + json enabled → 2 calls/file × 2 files = 4 at 10/min → <1 min.
+    const s = estimateRun(2, {
+      ...baseOpts,
+      pdf: false,
+      assets: false,
+    });
+    expect(s).toBe("~4 API calls at 10/min ≈ <1 min");
+  });
+
+  it("appends a browser-work estimate when fig is on (~75s/file)", () => {
+    // 4 files × 75s = 300s = 5 min browser work; API: 4×4=16 at 10/min = 1.6 min.
+    const s = estimateRun(4, { ...baseOpts, fig: true });
+    expect(s).toContain("~16 API calls at 10/min ≈ 1.6 min");
+    expect(s).toContain("~75s/file browser work ≈ 5.0 min");
+  });
+
+  it("singularises 'call' for exactly one API call", () => {
+    // 1 file, only meta enabled → 1 call.
+    const s = estimateRun(1, {
+      rpm: 10,
+      fig: false,
+      meta: true,
+      thumbnail: false,
+      json: false,
+      pdf: false,
+      assets: false,
+    });
+    expect(s).toBe("~1 API call at 10/min ≈ <1 min");
+  });
+
+  it("rounds large minute counts to whole numbers", () => {
+    // 200 files × 4 calls = 800 at 10/min = 80 min.
+    const s = estimateRun(200, baseOpts);
+    expect(s).toBe("~800 API calls at 10/min ≈ 80 min");
   });
 });
 

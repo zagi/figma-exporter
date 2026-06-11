@@ -12,10 +12,19 @@
  *    "fresh" (no work, no report-running).
  *  - Otherwise: report "running", run the step, then on success record the
  *    artifact (markDone, or markSkipped when the step returns `{ skipped }`).
- *  - On error: cancellation re-throws (aborts the whole export); any other error
- *    is recorded in `FileResult.errors` with state "failed" and NO manifest
- *    entry is written, so a later resume retries it. Steps are independent — a
- *    meta failure must not block thumbnail or json.
+ *  - On error: cancellation re-throws (aborts the whole export); a DISK-FULL
+ *    error (ENOSPC/EDQUOT) ALSO re-throws — as `CliError("disk full …", 2)` —
+ *    because it is not per-file recoverable (every later write would fail the
+ *    same way). Any OTHER error is recorded in `FileResult.errors` with state
+ *    "failed" and NO manifest entry is written, so a later resume retries it.
+ *    Steps are independent — a meta failure must not block thumbnail or json.
+ *
+ * Drain contract (changed in phase 10): `exportFile` now rejects on TWO classes
+ * of error — cancellation (as before) AND disk-full (new). Both rejections are
+ * caught by the two-lane pipeline's `Promise.allSettled`, which lets every other
+ * file's in-flight work settle (temp-file cleanup) BEFORE surfacing the fatal
+ * disk-full `CliError(2)`. A non-cancellation, non-disk-full step error is still
+ * captured in the FileResult and never rejects the file.
  */
 
 import { runAssetsStep } from "../steps/assets.js";
@@ -30,7 +39,12 @@ import type {
   FileResult,
   PlannedFile,
 } from "../types.js";
-import { CancelledError, isAbortError } from "../util/errors.js";
+import {
+  CancelledError,
+  CliError,
+  isAbortError,
+  isDiskFullError,
+} from "../util/errors.js";
 import { ensureDir, sanitizeName } from "../util/fs.js";
 
 /** Outcome a step hands back: produced (with metrics) or intentionally skipped. */
@@ -63,6 +77,22 @@ interface StepDef {
 /** Re-throw cancellation; classify everything else as a per-step failure. */
 function isCancellation(err: unknown): boolean {
   return isAbortError(err) || err instanceof CancelledError;
+}
+
+/**
+ * Rethrow `err` if it is FATAL to the whole run, leaving recoverable errors to
+ * be captured per-file. Two fatal classes:
+ *  - cancellation (abort/CancelledError) — rethrown unchanged so the abort
+ *    reason / exit 130 is preserved.
+ *  - disk-full (ENOSPC/EDQUOT) — rethrown as a fresh `CliError(2)` so the run
+ *    aborts with the documented "disk full" message and exit code (F20).
+ * Returns normally for everything else (the caller records the per-file error).
+ */
+function rethrowIfFatal(err: unknown): void {
+  if (isCancellation(err)) throw err;
+  if (isDiskFullError(err)) {
+    throw new CliError("disk full — aborting run", 2);
+  }
 }
 
 /** Throw the run's abort reason (or a CancelledError) iff the signal aborted. */
@@ -253,8 +283,9 @@ export async function exportFile(
     }
   }
   if (!setupOk) {
-    // Cancellation during setup aborts the whole export (consistent with steps).
-    if (isCancellation(setupError)) throw setupError;
+    // Cancellation during setup aborts the whole export (consistent with steps);
+    // disk-full during ensureDir/beginFile is fatal too (rethrown as CliError 2).
+    rethrowIfFatal(setupError);
     const message =
       setupError instanceof Error ? setupError.message : String(setupError);
     errors.push({ step: "meta", message: `file setup failed: ${message}` });
@@ -329,8 +360,9 @@ export async function exportFile(
         }
       }
     } catch (err) {
-      // Cancellation aborts the whole export — never recorded as a step failure.
-      if (isCancellation(err)) throw err;
+      // Cancellation aborts the whole export; disk-full (ENOSPC/EDQUOT) is fatal
+      // too — both rethrow and are NEVER recorded as a per-step failure.
+      rethrowIfFatal(err);
       const message = err instanceof Error ? err.message : String(err);
       errors.push({ step: step.kind, message });
       artifacts[step.kind] = "failed";

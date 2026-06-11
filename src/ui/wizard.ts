@@ -47,6 +47,10 @@ export interface WizardDeps {
   out: string;
   /** Whether `--out` was explicitly passed (suppresses the out-dir prompt). */
   outFromFlag: boolean;
+  /** Whether `--zip` was passed on the CLI (true → don't ask; just zip). */
+  zipFromFlag: boolean;
+  /** The resolved `--zip` value (used when `zipFromFlag` so the flag wins). */
+  zip: boolean;
   signal?: AbortSignal;
 }
 
@@ -65,6 +69,8 @@ export interface WizardResult {
   out: string;
   /** Whether the user opted into the true .fig browser download this run. */
   fig: boolean;
+  /** Whether to bundle the finished export into `<out>.zip`. */
+  zip: boolean;
 }
 
 /** Throw CancelledError if a clack result is the cancel symbol. */
@@ -301,7 +307,27 @@ export async function runWizard(deps: WizardDeps): Promise<WizardResult> {
   // failing later — the rest of the export still proceeds.
   const fig = await promptFig(deps);
 
-  return { api, teamRefs, fileRefs, tree, selection, out, fig };
+  // 7. Optional zip-on-done. The `--zip` flag wins if it was passed (don't ask);
+  // otherwise ask, defaulting to NO (a zip is a deliberate extra, unlike .fig).
+  const zip = await promptZip(deps);
+
+  return { api, teamRefs, fileRefs, tree, selection, out, fig, zip };
+}
+
+/**
+ * Resolve the zip-on-done choice. When `--zip` was passed on the CLI the flag is
+ * authoritative (no prompt); otherwise ask with a NO default.
+ */
+async function promptZip(deps: WizardDeps): Promise<boolean> {
+  const { clack } = deps;
+  if (deps.zipFromFlag) return deps.zip;
+
+  const want = await clack.confirm({
+    message: "Zip the export when done?",
+    initialValue: false,
+  });
+  assertNotCancelled(clack, want);
+  return want;
 }
 
 /**

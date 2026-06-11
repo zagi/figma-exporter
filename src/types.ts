@@ -138,7 +138,12 @@ export interface Reporter {
     detail?: string,
   ): void;
   warn(msg: string): void;
-  done(results: FileResult[]): void;
+  /**
+   * Print the final summary. `opts.wallMs` (when supplied) is the run's measured
+   * wall-clock duration — used for the totals line instead of the sum of
+   * per-file durations, which understates a concurrent run.
+   */
+  done(results: FileResult[], opts?: { wallMs?: number }): void;
   /** Stop any active progress display with an error message. No-op if idle. */
   abort?(message?: string): void;
 }

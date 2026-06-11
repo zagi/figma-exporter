@@ -24,6 +24,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.4.16",
     "@figma/rest-api-spec": "^0.40.0",
+    "@types/archiver": "^8.0.0",
     "@types/node": "^25.9.3",
     "tsdown": "^0.22.2",
     "tsx": "^4.22.4",
@@ -32,6 +33,7 @@
   },
   "dependencies": {
     "@clack/prompts": "^1.5.1",
+    "archiver": "^8.0.0",
     "commander": "^15.0.0",
     "p-limit": "^7.3.0",
     "pdf-lib": "^1.17.1",

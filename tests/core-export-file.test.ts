@@ -154,6 +154,58 @@ describe("exportFile — orphaned directory warning", () => {
   });
 });
 
+describe("exportFile — disk full is fatal (F20)", () => {
+  // A markDone that throws ENOSPC simulates the disk filling mid-write. The
+  // per-step catch must classify it as FATAL and reject the whole file with a
+  // CliError(2) — NOT record it as an ordinary per-step failure.
+  it("rethrows a step's ENOSPC as CliError(2)", async () => {
+    const ctx = await ctxWithManifest();
+    // Make the FIRST markDone (meta) throw ENOSPC; subsequent ones never run.
+    const realMarkDone = ctx.manifest.markDone.bind(ctx.manifest);
+    let thrown = false;
+    ctx.manifest.markDone = async (key, kind, info) => {
+      if (!thrown) {
+        thrown = true;
+        throw Object.assign(new Error("write failed"), { code: "ENOSPC" });
+      }
+      return realMarkDone(key, kind, info);
+    };
+
+    await expect(exportFile(ctx, file())).rejects.toMatchObject({
+      name: "CliError",
+      exitCode: 2,
+      message: expect.stringContaining("disk full"),
+    });
+  });
+
+  // EDQUOT (over quota) is treated identically to ENOSPC.
+  it("rethrows a setup EDQUOT (beginFile) as CliError(2)", async () => {
+    const ctx = await ctxWithManifest();
+    ctx.manifest.beginFile = async () => {
+      throw Object.assign(new Error("quota exceeded"), { code: "EDQUOT" });
+    };
+
+    await expect(exportFile(ctx, file())).rejects.toMatchObject({
+      name: "CliError",
+      exitCode: 2,
+    });
+  });
+
+  // Defense: a wrapped ENOSPC reached via `.cause` is still fatal.
+  it("rethrows a wrapped (.cause) ENOSPC as CliError(2)", async () => {
+    const ctx = await ctxWithManifest();
+    ctx.manifest.beginFile = async () => {
+      const inner = Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+      throw new Error("mkdir failed", { cause: inner });
+    };
+
+    await expect(exportFile(ctx, file())).rejects.toMatchObject({
+      name: "CliError",
+      exitCode: 2,
+    });
+  });
+});
+
 describe("exportFile — cancellation", () => {
   it("rejects and writes no further artifacts when aborted before running", async () => {
     const ac = new AbortController();

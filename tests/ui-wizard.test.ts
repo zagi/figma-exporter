@@ -134,6 +134,8 @@ function makeOnboardDeps(overrides: {
     fileRefs: [],
     out: "./figma-export",
     outFromFlag: false,
+    zipFromFlag: false,
+    zip: false,
   };
 }
 

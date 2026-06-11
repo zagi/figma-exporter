@@ -48,6 +48,63 @@ export function formatDuration(ms: number): string {
   return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
+/** Per-file browser work (seconds) the .fig automation adds when enabled. */
+const FIG_SECONDS_PER_FILE = 75;
+
+/**
+ * A rough, UPFRONT wall-time estimate string for a run of `fileCount` files,
+ * printed right after selection so a user can decide whether to wait. PURE.
+ *
+ * Models the two cost centres separately:
+ *  - the rate-limited API sweep: total calls ÷ rpm, in minutes;
+ *  - when `--fig` is on, ~75s/file of serial browser work, in minutes.
+ *
+ * Only RATE-LIMITED Figma API calls are counted (the ones the rpm limiter
+ * gates): meta=1, json=1, pdf-render=1, assets-fills=1 per file. CDN byte
+ * downloads (thumbnail bytes, pdf parts, asset images) and the thumbnail step
+ * (served from a listing/CDN URL) are NOT counted — they don't pass the limiter.
+ *
+ * Both figures are deliberately coarse (whole/one-decimal minutes, floored at
+ * "<1 min") — a "should I get coffee?" signal, not an SLA.
+ */
+export function estimateRun(
+  fileCount: number,
+  opts: {
+    rpm: number;
+    fig: boolean;
+    meta: boolean;
+    thumbnail: boolean;
+    json: boolean;
+    pdf: boolean;
+    assets: boolean;
+  },
+): string {
+  const perFileCalls =
+    (opts.meta ? 1 : 0) +
+    (opts.json ? 1 : 0) +
+    (opts.pdf ? 1 : 0) +
+    (opts.assets ? 1 : 0);
+  // thumbnail makes no rate-limited call in the common path → 0 (intentional).
+  const totalCalls = perFileCalls * fileCount;
+  const rpm = opts.rpm > 0 ? opts.rpm : 1;
+  const apiMinutes = totalCalls / rpm;
+
+  let s = `~${totalCalls} API call${totalCalls === 1 ? "" : "s"} at ${rpm}/min ≈ ${fmtMinutes(apiMinutes)}`;
+  if (opts.fig) {
+    const figMinutes = (FIG_SECONDS_PER_FILE * fileCount) / 60;
+    s += ` + ~${FIG_SECONDS_PER_FILE}s/file browser work ≈ ${fmtMinutes(figMinutes)}`;
+  }
+  return s;
+}
+
+/** Render minutes as a coarse "≈ N min" string, never below "<1 min". */
+function fmtMinutes(minutes: number): string {
+  if (minutes <= 0) return "0 min";
+  if (minutes < 1) return "<1 min";
+  if (minutes < 10) return `${minutes.toFixed(1)} min`;
+  return `${Math.round(minutes)} min`;
+}
+
 /** The artifact kinds that appear in at least one result, in canonical order. */
 function presentKinds(results: FileResult[]): ArtifactKind[] {
   const present = new Set<ArtifactKind>();
@@ -89,9 +146,16 @@ function pad(s: string, width: number): string {
  * the file's relDir. The table is followed by a blank line, a totals line, and
  * — when any step failed — an `errors.log` pointer line.
  *
+ * The totals line's duration is the run's WALL-CLOCK time when `opts.wallMs` is
+ * supplied (the accurate figure for a concurrent run); otherwise it falls back
+ * to the SUM of per-file durations (which over-counts overlapping work).
+ *
  * Returns the empty string for an empty result set (nothing to render).
  */
-export function formatSummaryTable(results: FileResult[]): string {
+export function formatSummaryTable(
+  results: FileResult[],
+  opts: { wallMs?: number } = {},
+): string {
   if (results.length === 0) return "";
 
   const kinds = presentKinds(results);
@@ -124,10 +188,14 @@ export function formatSummaryTable(results: FileResult[]): string {
   }
 
   const tally = tallyStates(results);
-  const totalDuration = results.reduce((sum, r) => sum + r.durationMs, 0);
+  // Prefer the measured wall-clock; fall back to the summed per-file durations.
+  const duration =
+    opts.wallMs !== undefined
+      ? opts.wallMs
+      : results.reduce((sum, r) => sum + r.durationMs, 0);
   lines.push("");
   lines.push(
-    `${tally.done} exported, ${tally.fresh} up-to-date, ${tally.skipped} skipped, ${tally.failed} failed · ${formatDuration(totalDuration)}`,
+    `${tally.done} exported, ${tally.fresh} up-to-date, ${tally.skipped} skipped, ${tally.failed} failed · ${formatDuration(duration)}`,
   );
 
   if (tally.failed > 0) {
@@ -160,8 +228,8 @@ export class PlainReporter implements Reporter {
     console.log(`warning: ${msg}`);
   }
 
-  done(results: FileResult[]): void {
-    const table = formatSummaryTable(results);
+  done(results: FileResult[], opts: { wallMs?: number } = {}): void {
+    const table = formatSummaryTable(results, opts);
     if (table) console.log(table);
   }
 
@@ -251,12 +319,12 @@ export class PrettyReporter implements Reporter {
     this.clack.log.warn(msg);
   }
 
-  done(results: FileResult[]): void {
+  done(results: FileResult[], opts: { wallMs?: number } = {}): void {
     if (this.spin) {
       this.spin.stop("Export complete");
       this.spin = undefined;
     }
-    const table = formatSummaryTable(results);
+    const table = formatSummaryTable(results, opts);
     if (table) {
       // Render the table as a single info block so clack frames it consistently.
       this.clack.log.info(table);

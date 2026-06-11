@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  createSigintHandler,
   makeFigFactory,
   type RawFlags,
   resolveRunOptions,
@@ -421,6 +422,68 @@ describe("runPipeline calls reporter.abort on runExport rejection", () => {
 
     expect(abortCalls).toContain("export interrupted");
     vi.restoreAllMocks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// createSigintHandler — two-signal SIGINT (F16)
+// ---------------------------------------------------------------------------
+
+describe("createSigintHandler — two-signal SIGINT", () => {
+  it("first signal aborts the controller with a CancelledError (no exit)", () => {
+    const controller = new AbortController();
+    const exitCodes: number[] = [];
+    const exit = ((code: number) => {
+      exitCodes.push(code);
+      return undefined as never;
+    }) as (code: number) => never;
+
+    const reasons: unknown[] = [];
+    controller.signal.addEventListener("abort", () =>
+      reasons.push(controller.signal.reason),
+    );
+
+    const { handler, state } = createSigintHandler(controller, exit);
+    handler();
+
+    expect(controller.signal.aborted).toBe(true);
+    expect((reasons[0] as Error).name).toBe("CancelledError");
+    expect(state.count).toBe(1);
+    // No hard exit on the first signal.
+    expect(exitCodes).toEqual([]);
+  });
+
+  it("second signal hard-exits 130", () => {
+    const controller = new AbortController();
+    const exitCodes: number[] = [];
+    const exit = ((code: number) => {
+      exitCodes.push(code);
+      return undefined as never;
+    }) as (code: number) => never;
+
+    const { handler, state } = createSigintHandler(controller, exit);
+    handler(); // first → abort
+    handler(); // second → hard exit
+
+    expect(state.count).toBe(2);
+    expect(exitCodes).toEqual([130]);
+  });
+
+  it("aborts exactly once even across repeated signals", () => {
+    const controller = new AbortController();
+    let aborts = 0;
+    controller.signal.addEventListener("abort", () => {
+      aborts += 1;
+    });
+    const exit = (() => undefined as never) as (code: number) => never;
+
+    const { handler } = createSigintHandler(controller, exit);
+    handler();
+    handler();
+    handler();
+
+    // The signal can only fire its abort event once.
+    expect(aborts).toBe(1);
   });
 });
 

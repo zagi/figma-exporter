@@ -10,7 +10,15 @@
  * run well within the burst budget even at the CLI's clamped rpm).
  */
 
-import { access, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import {
+  access,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -57,6 +65,30 @@ async function listFiles(root: string): Promise<string[]> {
   }
   await walk(root, "");
   return out.sort();
+}
+
+/** Is /usr/bin/unzip available (macOS always; some CI images may lack it)? */
+function hasUnzip(): boolean {
+  try {
+    execFileSync("/usr/bin/unzip", ["-v"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const UNZIP = hasUnzip();
+
+/** List archive entry names (files only) via `unzip -l`, sorted. */
+function listZip(zipPath: string): string[] {
+  const out = execFileSync("/usr/bin/unzip", ["-l", zipPath], {
+    encoding: "utf8",
+  });
+  const names: string[] = [];
+  for (const line of out.split("\n")) {
+    const m = line.match(/^\s*\d+\s+\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}\s+(.+)$/);
+    if (m?.[1] && !m[1].endsWith("/")) names.push(m[1]);
+  }
+  return names.sort();
 }
 
 beforeAll(async () => {
@@ -113,6 +145,8 @@ afterEach(async () => {
     else process.env[k] = v;
   }
   await rm(outDir, { recursive: true, force: true });
+  // The --zip tests write a sibling `<out>.zip` outside outDir — clean it too.
+  await rm(`${outDir}.zip`, { force: true });
   await rm(cfgDir, { recursive: true, force: true });
 });
 
@@ -209,6 +243,9 @@ describe("export e2e (non-interactive --yes)", () => {
         // stderr must contain a line that mentions the bad team id.
         const combined = stderrLines.join("\n");
         expect(combined).toMatch(/999999999/);
+        // F24: the command-level DiscoveryError surfaces its per-team warnings to
+        // stderr with the `discovery:` prefix (the cli.ts DiscoveryError handler).
+        expect(combined).toMatch(/discovery:/);
       } finally {
         stderrWrite.mockRestore();
         logSpy.mockRestore();
@@ -240,6 +277,73 @@ describe("export e2e (non-interactive --yes)", () => {
         const contents = await readFile(errLog, "utf8");
         expect(contents.trim().length).toBeGreaterThan(0);
         expect(contents).toMatch(/\bjson\b/);
+      } finally {
+        logSpy.mockRestore();
+      }
+    },
+    E2E_TIMEOUT,
+  );
+});
+
+describe.skipIf(!UNZIP)("export e2e — --zip", () => {
+  it(
+    "writes a sibling <out>.zip containing only the manifest allowlist; planted files are excluded",
+    async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        // Keep it fast + deterministic: meta/thumbnail/json only (no pdf/assets
+        // render traffic). The full allowlist-from-manifest path is still tested.
+        const code = await runCli([
+          ...exportArgs(),
+          "--no-pdf",
+          "--no-assets",
+          "--zip",
+        ]);
+        expect(code).toBe(0);
+
+        const destZip = `${outDir}.zip`;
+        expect(await pathExists(destZip)).toBe(true);
+
+        // The export produced 3 files, each with meta/thumbnail/document, plus a
+        // run-level manifest.json. No failures → no errors.log. Plant an external
+        // file and a leftover .part file in the OUTPUT ROOT after the run but
+        // before a SECOND zip, and assert they never enter the archive.
+        const onDisk = await listFiles(outDir);
+        const expectedEntries = onDisk.filter(
+          (f) =>
+            f === "manifest.json" ||
+            f.endsWith("/meta.json") ||
+            f.endsWith("/thumbnail.png") ||
+            f.endsWith("/document.json"),
+        );
+
+        const names = listZip(destZip);
+        expect(names).toEqual(expectedEntries.sort());
+        // Sanity: exactly the 9 artifacts + manifest = 10 entries.
+        expect(names.length).toBe(10);
+
+        // Plant operational/external files, then re-zip via a second --zip run
+        // (a rerun is all-fresh, fast) and confirm the plants are NOT archived.
+        await writeFile(join(outDir, "secret.txt"), "do not ship");
+        await writeFile(
+          join(outDir, "document.json.part-999-deadbeef"),
+          "leftover",
+        );
+
+        logSpy.mockClear();
+        const code2 = await runCli([
+          ...exportArgs(),
+          "--no-pdf",
+          "--no-assets",
+          "--zip",
+        ]);
+        expect(code2).toBe(0);
+
+        const names2 = listZip(destZip);
+        expect(names2).not.toContain("secret.txt");
+        expect(names2.some((n) => n.includes(".part-"))).toBe(false);
+        // The allowlist set is unchanged by the plants.
+        expect(names2).toEqual(expectedEntries.sort());
       } finally {
         logSpy.mockRestore();
       }

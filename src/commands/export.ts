@@ -23,7 +23,7 @@ import { sessionFilePath } from "../config/paths.js";
 import { resolveToken } from "../config/token.js";
 import { discoverTree } from "../core/discover.js";
 import { REGISTERED_KINDS } from "../core/export-file.js";
-import { openManifest } from "../core/manifest.js";
+import { openManifest, readManifestDoc } from "../core/manifest.js";
 import { runExport } from "../core/pipeline.js";
 import { buildPlan } from "../core/plan.js";
 import {
@@ -31,6 +31,7 @@ import {
   parseFileRef,
   parseTeamRef,
 } from "../core/refs.js";
+import { zipExport } from "../core/zip.js";
 import type { FigDownloader } from "../fig/downloader.js";
 import { FigAuthError } from "../fig/downloader.js";
 import { createPlaywrightFigDownloader } from "../fig/playwright.js";
@@ -41,7 +42,7 @@ import type {
   Reporter,
   ResolvedOptions,
 } from "../types.js";
-import { pickReporter } from "../ui/progress.js";
+import { estimateRun, pickReporter } from "../ui/progress.js";
 import { describeExportPlan, runWizard } from "../ui/wizard.js";
 import { CancelledError, CliError, DiscoveryError } from "../util/errors.js";
 import { expandTilde } from "../util/fs.js";
@@ -81,6 +82,8 @@ export interface RawFlags {
   headed?: boolean;
   /** Raw string from --fig-timeout <s>; clamped in resolveRunOptions. */
   figTimeout?: string;
+  /** `--zip` bundles the finished export into a sibling `<out>.zip`. */
+  zip?: boolean;
 }
 
 /** Result of resolving flags against config + env (no token, no I/O). */
@@ -94,6 +97,8 @@ export interface ResolvedRun {
   selection: "all" | undefined;
   /** Whether `--out` was explicitly supplied (suppresses the wizard prompt). */
   outFromFlag: boolean;
+  /** Whether `--zip` was explicitly supplied (suppresses the wizard prompt). */
+  zipFromFlag: boolean;
   /** Effective non-interactive flag (true under `--yes`). */
   yes: boolean;
 }
@@ -154,8 +159,8 @@ function resolveRefs(
  *  - concurrency/rpm are integer-parsed and clamped (non-numeric → CliError 2).
  *  - `--fig` enables the browser .fig download; `--headed` shows the window;
  *    `--fig-timeout <s>` clamps the per-file canvas wait to [30, 600].
- *
- * `zip` is hard-set false here — wired in phase 10.
+ *  - `--zip` bundles the finished export into a sibling `<out>.zip`. The
+ *    interactive wizard asks (default no) only when the flag is absent.
  */
 export function resolveRunOptions(
   rawFlags: RawFlags,
@@ -239,7 +244,7 @@ export function resolveRunOptions(
 
   const opts: ResolvedOptions = {
     out,
-    zip: false, // wired in phase 10
+    zip: rawFlags.zip === true,
     fig: rawFlags.fig === true,
     pdf: rawFlags.pdf !== false,
     assets: rawFlags.assets !== false,
@@ -254,7 +259,52 @@ export function resolveRunOptions(
     ...(pdfMergeCapMb !== undefined ? { pdfMergeCapMb } : {}),
   };
 
-  return { opts, teamRefs, fileRefs, selection, outFromFlag, yes };
+  return {
+    opts,
+    teamRefs,
+    fileRefs,
+    selection,
+    outFromFlag,
+    zipFromFlag: rawFlags.zip !== undefined,
+    yes,
+  };
+}
+
+/**
+ * Build the two-signal SIGINT handler for a run (F16).
+ *
+ * First Ctrl-C → cooperative cancel: abort the controller with a
+ * {@link CancelledError}, so the pipeline tears down in-flight work, flushes
+ * partial state, and unwinds to exit 130. A second Ctrl-C (the user is impatient
+ * / a wedged teardown) → HARD exit 130 immediately via `process.exit`, skipping
+ * any further cleanup.
+ *
+ * Returned as a `{ handler, state }` pair (rather than wired to `process`
+ * inline) so it is unit-testable: a test can call `handler()` once and twice and
+ * assert the abort-then-hard-exit behaviour while spying on `process.exit`. The
+ * caller is responsible for `process.on("SIGINT", handler)` and removing it on
+ * completion.
+ *
+ * `exit` is injected (defaults to `process.exit`) purely so tests can capture
+ * the hard-exit without killing the test runner.
+ */
+export function createSigintHandler(
+  controller: AbortController,
+  exit: (code: number) => never = process.exit,
+): { handler: () => void; state: { count: number } } {
+  const state = { count: 0 };
+  const handler = (): void => {
+    state.count += 1;
+    if (state.count === 1) {
+      // First signal: cooperative cancel.
+      controller.abort(new CancelledError());
+      return;
+    }
+    // Second (or later) signal: stop waiting for graceful teardown — hard exit
+    // with the conventional SIGINT code so the shell sees 130.
+    exit(130);
+  };
+  return { handler, state };
 }
 
 /** Count files whose every ENABLED artifact kind is already fresh. */
@@ -378,6 +428,8 @@ async function runPipeline(args: {
   }
 
   notify.info(describeExportPlan(opts, opts.out));
+  // Upfront, rough wall-time estimate so a user can decide whether to wait.
+  notify.info(estimateRun(plan.length, opts));
 
   const manifest = await openManifest(opts.out);
 
@@ -401,6 +453,9 @@ async function runPipeline(args: {
   // it is only ever called from the fig lane (so a non-fig run never loads it).
   const fig = opts.fig ? makeFigFactory(opts, reporter) : undefined;
 
+  // Wall-clock anchor for the summary's duration line (covers BOTH lanes plus
+  // any browser work, unlike the per-file durations summed in the table).
+  const runStart = Date.now();
   let results: Awaited<ReturnType<typeof runExport>>;
   try {
     results = await runExport(plan, {
@@ -418,15 +473,49 @@ async function runPipeline(args: {
 
   // reporter.done prints the summary table; the terminal outro closes the run
   // (and, interactively, the clack session) with a one-line verdict.
-  reporter.done(results);
+  reporter.done(results, { wallMs: Date.now() - runStart });
   const failed = results.filter((r) => r.errors.length > 0).length;
+
+  // --zip: bundle the finished export into a sibling `<out>.zip` (overwriting any
+  // prior archive atomically). Runs after a completed run REGARDLESS of failures
+  // (a partial export is still worth shipping), but NEVER when the run was
+  // cancelled — `runExport` would have thrown on abort and never reached here, so
+  // reaching this point already means "not cancelled". A zip failure is fatal
+  // (CliError 2 from zipExport); a manifest that vanished/corrupted is a warning.
+  let zipNote = "";
+  if (opts.zip) {
+    const destZip = `${opts.out}.zip`;
+    const doc = await readManifestDoc(opts.out);
+    if (doc === null) {
+      reporter.warn(`zip skipped: no readable manifest at ${opts.out}`);
+    } else {
+      const { bytes, entries } = await zipExport(opts.out, doc, destZip, (m) =>
+        reporter.warn(m),
+      );
+      zipNote = ` · zipped ${entries} file${
+        entries === 1 ? "" : "s"
+      } → ${destZip} (${formatBytes(bytes)})`;
+      notify.info(`Zip written: ${destZip} (${formatBytes(bytes)})`);
+    }
+  }
+
   notify.outro(
-    failed > 0
+    (failed > 0
       ? `Done with ${failed} failed file${failed === 1 ? "" : "s"} → ${opts.out}`
-      : `Done → ${opts.out}`,
+      : `Done → ${opts.out}`) + zipNote,
   );
 
   return failed > 0 ? 1 : 0;
+}
+
+/** Render a byte count as a compact "1.2 MB" / "812 KB" / "42 B". */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
 }
 
 /** Register the default (export) action on the program. */
@@ -466,6 +555,10 @@ export function registerExportCommand(program: Command): void {
       "--fig-timeout <s>",
       `bounds the per-file editor-load AND download waits for .fig download (${FIG_TIMEOUT_MIN_S}-${FIG_TIMEOUT_MAX_S}s, default ${DEFAULT_FIG_TIMEOUT_S})`,
     )
+    .option(
+      "--zip",
+      "after the export, bundle it into a sibling <out>.zip (the interactive wizard asks, defaulting to no)",
+    )
     .action(async (rawFlags: RawFlags) => {
       const exitCode = await runExportAction(rawFlags);
       // Propagate a non-zero pipeline exit code through commander → runCli by
@@ -498,11 +591,13 @@ export async function runExportAction(rawFlags: RawFlags): Promise<number> {
     process.stderr.write("warning: --headed has no effect without --fig\n");
   }
 
-  // Single-SIGINT abort: cancel the run cooperatively (full two-signal
-  // hard-exit polish is phase 10). CancelledError → 130 via runCli.
+  // Two-signal SIGINT (F16): the FIRST Ctrl-C aborts cooperatively (the pipeline
+  // tears down in-flight work and unwinds to exit 130 via runCli); a SECOND
+  // Ctrl-C hard-exits 130 immediately. We register with `process.on` (not
+  // `once`) so the second signal is still delivered, and remove it on completion.
   const controller = new AbortController();
-  const onSigint = () => controller.abort(new CancelledError());
-  process.once("SIGINT", onSigint);
+  const { handler: onSigint } = createSigintHandler(controller);
+  process.on("SIGINT", onSigint);
 
   try {
     const limiter = createLimiter({ rpm: opts.rpm });
@@ -519,15 +614,18 @@ export async function runExportAction(rawFlags: RawFlags): Promise<number> {
           fileRefs: resolved.fileRefs,
           out: opts.out,
           outFromFlag: resolved.outFromFlag,
+          zipFromFlag: resolved.zipFromFlag,
+          zip: opts.zip,
           signal: controller.signal,
         });
 
-        // The wizard owns the fig decision interactively (it may have just run a
-        // browser login); fold it into the resolved opts before the pipeline.
+        // The wizard owns the fig + zip decisions interactively (it may have just
+        // run a browser login); fold them into the resolved opts before the run.
         const finalOpts: ResolvedOptions = {
           ...opts,
           out: wizard.out,
           fig: wizard.fig,
+          zip: wizard.zip,
         };
         return await runPipeline({
           tree: wizard.tree,

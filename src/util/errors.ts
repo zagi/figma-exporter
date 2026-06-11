@@ -78,3 +78,29 @@ export function isTimeoutError(e: unknown): boolean {
   }
   return false;
 }
+
+/**
+ * Returns true when `e` is an out-of-space / over-quota filesystem error —
+ * `ENOSPC` (no space left on device) or `EDQUOT` (disk quota exceeded). These
+ * are NOT per-file recoverable: every subsequent write will fail the same way,
+ * so the run must abort rather than burn through the whole plan re-trying.
+ *
+ * Recurses into `.cause` because higher layers (e.g. a streaming pipeline) may
+ * wrap the original `NodeJS.ErrnoException` inside another Error. Reads `.code`
+ * off any object in the chain so a manually-assigned `{ code: "ENOSPC" }` is
+ * caught even when `e` isn't a Node `Error` subclass.
+ */
+export function isDiskFullError(e: unknown): boolean {
+  let cur: unknown = e;
+  // Bound the walk so a self-referential cause chain can't loop forever.
+  for (
+    let depth = 0;
+    cur !== null && cur !== undefined && depth < 20;
+    depth++
+  ) {
+    const code = (cur as { code?: unknown }).code;
+    if (code === "ENOSPC" || code === "EDQUOT") return true;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}

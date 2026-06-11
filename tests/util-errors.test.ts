@@ -4,6 +4,7 @@ import {
   AuthError,
   CliError,
   isAbortError,
+  isDiskFullError,
   isTimeoutError,
 } from "../src/util/errors.js";
 
@@ -137,5 +138,48 @@ describe("isTimeoutError", () => {
   it("returns false for non-Error values", () => {
     expect(isTimeoutError(null)).toBe(false);
     expect(isTimeoutError("timeout")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// isDiskFullError
+// ---------------------------------------------------------------------------
+describe("isDiskFullError", () => {
+  it("returns true for an ENOSPC error", () => {
+    const err = Object.assign(new Error("write failed"), { code: "ENOSPC" });
+    expect(isDiskFullError(err)).toBe(true);
+  });
+
+  it("returns true for an EDQUOT error", () => {
+    const err = Object.assign(new Error("quota"), { code: "EDQUOT" });
+    expect(isDiskFullError(err)).toBe(true);
+  });
+
+  it("returns true when ENOSPC is nested in .cause", () => {
+    const inner = Object.assign(new Error("no space"), { code: "ENOSPC" });
+    const wrapper = new Error("pipeline failed", { cause: inner });
+    expect(isDiskFullError(wrapper)).toBe(true);
+  });
+
+  it("returns true for a plain object carrying the code (not an Error)", () => {
+    expect(isDiskFullError({ code: "ENOSPC" })).toBe(true);
+  });
+
+  it("returns false for an unrelated errno (EACCES)", () => {
+    const err = Object.assign(new Error("perm"), { code: "EACCES" });
+    expect(isDiskFullError(err)).toBe(false);
+  });
+
+  it("returns false for a generic Error and non-Error values", () => {
+    expect(isDiskFullError(new Error("nope"))).toBe(false);
+    expect(isDiskFullError(null)).toBe(false);
+    expect(isDiskFullError(undefined)).toBe(false);
+    expect(isDiskFullError("ENOSPC")).toBe(false);
+  });
+
+  it("does not loop forever on a self-referential cause chain", () => {
+    const err = new Error("x") as Error & { cause?: unknown };
+    err.cause = err;
+    expect(isDiskFullError(err)).toBe(false);
   });
 });

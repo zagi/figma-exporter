@@ -118,6 +118,30 @@ function asManifestDoc(value: unknown): ManifestDoc | null {
   return value as ManifestDoc;
 }
 
+/**
+ * Read and validate the manifest doc at `<outRoot>/manifest.json`, or return
+ * null when it is absent / unparseable / structurally invalid. Read-only: unlike
+ * {@link openManifest} it never rewrites or quarantines a bad file. Used by the
+ * zip step, which needs the recorded artifact allowlist after a run.
+ */
+export async function readManifestDoc(
+  outRoot: string,
+): Promise<ManifestDoc | null> {
+  const manifestPath = path.join(outRoot, MANIFEST_NAME);
+  try {
+    const raw = await readFile(manifestPath, "utf8");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    return asManifestDoc(parsed);
+  } catch {
+    return null;
+  }
+}
+
 export async function openManifest(outRoot: string): Promise<ManifestStore> {
   const manifestPath = path.join(outRoot, MANIFEST_NAME);
 

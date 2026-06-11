@@ -456,3 +456,38 @@ describe("pipeline — sweep + cancellation", () => {
     });
   });
 });
+
+describe("pipeline — disk full aborts the run (F20)", () => {
+  // ENOSPC mid-run is fatal: runExport rejects with CliError(2). The drain
+  // contract guarantees the OTHER file's in-flight work settles BEFORE the
+  // rejection surfaces — we assert the non-failing file's artifacts landed on
+  // disk even though the run as a whole rejected.
+  it("rejects CliError(2) while letting other files' work settle first", async () => {
+    const plan = buildPlan(twoFileTree(), "all", outRoot);
+    const failKey = plan[0]?.key as string;
+    const okKey = plan[1]?.key as string;
+    const { ctx } = await freshCtx();
+
+    // Make ONLY the failing file's first markDone throw ENOSPC; the other file
+    // uses the real manifest and completes normally.
+    const realMarkDone = ctx.manifest.markDone.bind(ctx.manifest);
+    const failedOnce = new Set<string>();
+    ctx.manifest.markDone = async (key, kind, info) => {
+      if (key === failKey && !failedOnce.has(key)) {
+        failedOnce.add(key);
+        throw Object.assign(new Error("write failed"), { code: "ENOSPC" });
+      }
+      return realMarkDone(key, kind, info);
+    };
+
+    await expect(runExport(plan, ctx)).rejects.toMatchObject({
+      name: "CliError",
+      exitCode: 2,
+    });
+
+    // The OK file's work drained: its document.json exists on disk. (relDir maps
+    // to a Design/Core/<Name>-<key8> dir; resolve it from the plan.)
+    const okDir = plan.find((f) => f.key === okKey)?.dir as string;
+    expect(await exists(path.join(okDir, "document.json"))).toBe(true);
+  });
+});
