@@ -301,7 +301,8 @@ export function createSigintHandler(
       return;
     }
     // Second (or later) signal: stop waiting for graceful teardown — hard exit
-    // with the conventional SIGINT code so the shell sees 130.
+    // with the conventional SIGINT code so the shell sees 130. process.exit
+    // skips our finally; Playwright's own signal/exit hooks reap the browser.
     exit(130);
   };
   return { handler, state };
@@ -428,15 +429,16 @@ async function runPipeline(args: {
   }
 
   notify.info(describeExportPlan(opts, opts.out));
-  // Upfront, rough wall-time estimate so a user can decide whether to wait.
-  notify.info(estimateRun(plan.length, opts));
 
   const manifest = await openManifest(opts.out);
 
   // Resume notice: how many files are entirely up to date already.
+  // Computed BEFORE the estimate so the estimate reflects the real remaining
+  // work (not the total plan length, which is misleading on a resume).
   const kinds = enabledKinds(opts);
+  let unchanged = 0;
   if (!opts.force) {
-    const unchanged = await countUnchanged(plan, kinds, (f, k) =>
+    unchanged = await countUnchanged(plan, kinds, (f, k) =>
       manifest.isFresh(f, k),
     );
     if (unchanged > 0) {
@@ -445,6 +447,12 @@ async function runPipeline(args: {
       );
     }
   }
+
+  // Upfront, rough wall-time estimate so a user can decide whether to wait.
+  // Uses the REMAINING file count (plan minus already-fresh) so a resume shows
+  // a realistic figure rather than the full original plan size.
+  const remainingCount = opts.force ? plan.length : plan.length - unchanged;
+  notify.info(estimateRun(remainingCount, opts));
 
   const reporter = await pickReporter({ yes: args.yes });
 

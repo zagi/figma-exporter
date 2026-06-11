@@ -593,3 +593,48 @@ describe("singleton bisect termination", () => {
     expect(mock.hits.images).toBe(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Caller-abort classification (fix: cancellation must not depend on abort
+// reason's name — callerSignal.aborted checked BEFORE retryability).
+// ---------------------------------------------------------------------------
+describe("caller-abort classification", () => {
+  it("fetch rejecting with a TypeError while callerSignal is aborted → rejects with caller reason, not retried", async () => {
+    // Build a CancelledError as the abort reason so the assertion can confirm
+    // the caller's own reason is surfaced (not a generic Error or the TypeError).
+    const { CancelledError } = await import("../src/util/errors.js");
+    const cancelReason = new CancelledError("user cancelled");
+
+    const ac = new AbortController();
+
+    // Inject a fetchImpl that rejects with a TypeError (wrong name — would
+    // NOT be classified as an AbortError by isAbortError). This simulates the
+    // real-world case where the platform wraps the cancellation inside a plain
+    // network error. Abort the controller synchronously before the fetch body
+    // runs so callerSignal.aborted is true when the catch block is reached.
+    let fetchCalls = 0;
+    const fakeFetch: typeof fetch = () => {
+      fetchCalls += 1;
+      ac.abort(cancelReason);
+      return Promise.reject(new TypeError("network error after abort"));
+    };
+
+    const api = createApi({
+      token: "cancel-test-123456",
+      baseUrl: mock.baseUrl,
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: fakeFetch,
+      signal: ac.signal,
+    });
+
+    const err = await api.getMe().then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+
+    // Must surface the caller's CancelledError, not the TypeError.
+    expect(err).toBe(cancelReason);
+    // Must NOT have been retried — fetch called exactly once.
+    expect(fetchCalls).toBe(1);
+  });
+});

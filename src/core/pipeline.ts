@@ -31,7 +31,7 @@
  * The downloader (if it was ever instantiated) is always closed in a finally.
  */
 
-import { appendFile } from "node:fs/promises";
+import { appendFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import pLimit from "p-limit";
 import { FigAuthError } from "../fig/downloader.js";
@@ -84,6 +84,15 @@ export async function runExport(
   plan: PlannedFile[],
   ctx: ExportContext,
 ): Promise<FileResult[]> {
+  // Truncate errors.log at run start so failures from a previous run that have
+  // since been fixed do not linger. A fresh run with zero errors produces no
+  // file at all (appendErrorLog is a no-op when there are no errors).
+  try {
+    await unlink(path.join(ctx.opts.out, ERROR_LOG_NAME));
+  } catch {
+    // File absent is expected; any other error is benign — we'll overwrite anyway.
+  }
+
   // Remove leftover .part-* temp files from a prior interrupted run.
   const swept = await sweepPartFiles(ctx.opts.out);
   if (swept > 0) {

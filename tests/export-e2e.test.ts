@@ -285,6 +285,119 @@ describe("export e2e (non-interactive --yes)", () => {
   );
 });
 
+describe("export e2e — freshness-aware estimate on rerun", () => {
+  it(
+    "estimate on second run reflects ~0 remaining files (small API-call count)",
+    async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        // First run — exports everything.
+        const code1 = await runCli([
+          ...exportArgs(),
+          "--no-pdf",
+          "--no-assets",
+        ]);
+        expect(code1).toBe(0);
+
+        logSpy.mockClear();
+
+        // Second run — everything is fresh; estimate must reflect 0 remaining.
+        const code2 = await runCli([
+          ...exportArgs(),
+          "--no-pdf",
+          "--no-assets",
+        ]);
+        expect(code2).toBe(0);
+
+        const loggedLines = logSpy.mock.calls.map((args) => String(args[0]));
+        // Find the estimate line (contains "API call" or "0 API calls").
+        const estimateLine = loggedLines.find((l) => /API call/.test(l));
+        expect(estimateLine).toBeDefined();
+
+        // The estimate must report 0 API calls (all files fresh → 0 remaining).
+        const callCountMatch = estimateLine?.match(/^~(\d+) API call/);
+        expect(callCountMatch).not.toBeNull();
+        expect(Number(callCountMatch?.[1])).toBe(0);
+      } finally {
+        logSpy.mockRestore();
+      }
+    },
+    E2E_TIMEOUT,
+  );
+});
+
+// Two-run error-log tests need extra headroom: the fault run exhausts the
+// client retry budget per file (~7s × 3 files concurrent), then the force-
+// rerun re-exports everything. Give them 2× the single-run budget.
+const E2E_TWO_RUN_TIMEOUT = E2E_TIMEOUT * 2;
+
+describe("export e2e — per-run errors.log", () => {
+  it(
+    "errors.log cleared on a succeeding rerun after a prior failure",
+    async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        // Run 1: inject faults so json downloads fail → exit 1 + errors.log written.
+        mock.faults.cutMidBodyTimes("file", 100);
+        const code1 = await runCli([...exportArgs(), "--no-assets"]);
+        expect(code1).toBe(1);
+
+        const errLog = join(outDir, "errors.log");
+        expect(await pathExists(errLog)).toBe(true);
+        const contents1 = await readFile(errLog, "utf8");
+        expect(contents1.trim().length).toBeGreaterThan(0);
+
+        // Run 2: clear faults (all steps succeed) + --force to re-export.
+        // errors.log must be ABSENT after a clean run.
+        mock.faults.reset();
+        const code2 = await runCli([...exportArgs(), "--no-assets", "--force"]);
+        expect(code2).toBe(0);
+
+        // errors.log must be gone — a clean run produces no file.
+        expect(await pathExists(errLog)).toBe(false);
+      } finally {
+        logSpy.mockRestore();
+      }
+    },
+    E2E_TWO_RUN_TIMEOUT,
+  );
+
+  it.skipIf(!UNZIP)(
+    "rerun success → errors.log absent from the zip listing",
+    async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        // Run 1: inject faults → errors.log written + zipped.
+        mock.faults.cutMidBodyTimes("file", 100);
+        const code1 = await runCli([...exportArgs(), "--no-assets", "--zip"]);
+        expect(code1).toBe(1);
+
+        const destZip = `${outDir}.zip`;
+        expect(await pathExists(destZip)).toBe(true);
+        const names1 = listZip(destZip);
+        expect(names1).toContain("errors.log");
+
+        // Run 2: fix faults → clean run, errors.log removed from disk.
+        mock.faults.reset();
+        const code2 = await runCli([
+          ...exportArgs(),
+          "--no-assets",
+          "--zip",
+          "--force",
+        ]);
+        expect(code2).toBe(0);
+
+        // errors.log must be absent from the zip on the second run.
+        const names2 = listZip(destZip);
+        expect(names2).not.toContain("errors.log");
+      } finally {
+        logSpy.mockRestore();
+      }
+    },
+    E2E_TWO_RUN_TIMEOUT,
+  );
+});
+
 describe.skipIf(!UNZIP)("export e2e — --zip", () => {
   it(
     "writes a sibling <out>.zip containing only the manifest allowlist; planted files are excluded",

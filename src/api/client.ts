@@ -300,8 +300,19 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
           continue;
         }
 
-        // User/programmatic abort: propagate immediately.
-        // TODO(phase 10): when SIGINT wiring lands, check callerSignal?.aborted before classifying retryability — cancellation must not depend on the abort reason's name (review 2026-06-11, issue 2).
+        // Caller cancellation: propagate immediately, without retrying.
+        // Check callerSignal FIRST — if the caller aborted, the rejection reason
+        // may be any error (e.g. a TypeError with a non-"AbortError" name), so
+        // retryability classification must not run before we check this.
+        // Important: AbortSignal.timeout() firing is NOT the caller signal — that
+        // produces a TimeoutError which must stay on the retryable path below.
+        if (callerSignal?.aborted) {
+          throw callerSignal.reason instanceof Error
+            ? callerSignal.reason
+            : err;
+        }
+        // Non-caller abort (e.g. a per-attempt timeout signal independently
+        // rejected): classify via the error name as before.
         if (isAbortError(err)) {
           throw err;
         }
