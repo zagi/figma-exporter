@@ -26,6 +26,13 @@ export class AuthError extends CliError {
   }
 }
 
+export class CancelledError extends CliError {
+  constructor(message = "cancelled") {
+    super(message, 130);
+    this.name = "CancelledError";
+  }
+}
+
 /**
  * Returns true when `e` represents a user or programmatic abort
  * (e.g. `AbortController.abort()`). Recurses into `.cause` because

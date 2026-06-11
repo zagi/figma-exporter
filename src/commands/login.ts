@@ -3,7 +3,7 @@ import { loadConfig, saveConfig } from "../config/config.js";
 import { configFilePath } from "../config/paths.js";
 import type { FigmaUserInfo } from "../config/token.js";
 import { validateToken } from "../config/token.js";
-import { AuthError, CliError } from "../util/errors.js";
+import { AuthError, CancelledError, CliError } from "../util/errors.js";
 
 const MAX_ATTEMPTS = 3;
 
@@ -25,7 +25,7 @@ export interface LoginResult {
  *
  * If FIGMA_TOKEN is set, validates it and reports without prompting.
  * Otherwise prompts up to MAX_ATTEMPTS times, then throws AuthError(3).
- * Throws AuthError with exit 130 on cancel (caller must handle the symbol).
+ * Throws CancelledError (exitCode 130) on cancel (symbol from prompt).
  */
 export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
   const envToken = process.env.FIGMA_TOKEN;
@@ -37,7 +37,7 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
       `Save token to ${savePath}? (file mode 600)`,
     );
     if (typeof save === "symbol") {
-      throw new AuthError("cancelled");
+      throw new CancelledError();
     }
     if (save) {
       const existing = await loadConfig();
@@ -62,7 +62,7 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
     const raw = await deps.promptToken();
     if (typeof raw === "symbol") {
       // Clack cancel
-      throw new AuthError("cancelled");
+      throw new CancelledError();
     }
     const token = raw.trim();
     if (token.length === 0) {
@@ -89,7 +89,7 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
       `Save token to ${savePath}? (file mode 600)`,
     );
     if (typeof save === "symbol") {
-      throw new AuthError("cancelled");
+      throw new CancelledError();
     }
     if (save) {
       const existing = await loadConfig();
@@ -202,15 +202,13 @@ export function registerLoginCommand(program: Command): void {
 
         clack.outro(`Logged in as ${result.handle}`);
       } catch (err) {
-        if (err instanceof AuthError && err.message === "cancelled") {
+        if (err instanceof CancelledError) {
           clack.cancel("Login cancelled.");
-          process.exitCode = 130;
-          return;
+          throw err;
         }
         if (err instanceof AuthError) {
           clack.outro(`Authentication failed: ${err.message}`);
-          process.exitCode = err.exitCode;
-          return;
+          throw err;
         }
         throw err;
       }
