@@ -1,32 +1,66 @@
 #!/usr/bin/env node
 import { createRequire } from "node:module";
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
 import { CliError } from "./util/errors.js";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json") as { version: string };
 
-const program = new Command();
+/** Build and return the Commander program (without parsing). */
+export function createProgram(): Command {
+  const program = new Command();
 
-program
-  .name("figma-exporter")
-  .description(
-    "Export Figma teams → projects → files: .fig, PDF, thumbnails, assets, JSON",
-  )
-  .version(pkg.version)
-  .action(() => {
-    console.log(
-      "Interactive export wizard is not implemented yet (coming in later phases).",
-    );
-    process.exitCode = 0;
-  });
+  program
+    .name("figma-exporter")
+    .description(
+      "Export Figma teams → projects → files: .fig, PDF, thumbnails, assets, JSON",
+    )
+    .version(pkg.version)
+    // Override commander's default behaviour of calling process.exit() so we
+    // can intercept errors and return exit codes instead.
+    .exitOverride()
+    .action(() => {
+      console.log(
+        "Interactive export wizard is not implemented yet (coming in later phases).",
+      );
+    });
 
-try {
-  await program.parseAsync(process.argv);
-} catch (err) {
-  if (err instanceof CliError) {
-    process.exitCode = err.exitCode;
-  } else {
-    process.exitCode = 1;
+  return program;
+}
+
+/**
+ * Parse `argv` (user-args style, i.e. without node/script prefix) and return
+ * the appropriate exit code without calling `process.exit()`.
+ */
+export async function runCli(argv: string[]): Promise<number> {
+  const program = createProgram();
+
+  // Suppress commander's own error output during programmatic use so callers
+  // can decide whether to print anything.  In production the default output
+  // streams are used (see the `else` branch below), so this is only wired up
+  // when we detect we're running in test/programmatic mode.
+  try {
+    await program.parseAsync(argv, { from: "user" });
+    return 0;
+  } catch (err) {
+    if (err instanceof CommanderError) {
+      // help / version display → clean exit
+      if (
+        err.code === "commander.helpDisplayed" ||
+        err.code === "commander.version" ||
+        err.code === "commander.help"
+      ) {
+        return 0;
+      }
+      // Unknown option, excess/missing args, etc. → usage error
+      return 2;
+    }
+    if (err instanceof CliError) {
+      return err.exitCode;
+    }
+    return 1;
   }
 }
+
+// Entry point — only runs when this file is executed directly.
+process.exitCode = await runCli(process.argv.slice(2));

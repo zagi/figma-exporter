@@ -1,8 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 /** Matches the .part-<pid>-<rand> suffix used for atomic writes. */
-export const PART_SUFFIX_PATTERN: RegExp = /\.part-\d+-[a-z0-9]+$/;
+export const PART_SUFFIX_PATTERN: RegExp = /\.part-\d+-[0-9a-f]+$/;
 
 const WINDOWS_RESERVED = new Set([
   "CON",
@@ -30,11 +31,16 @@ const WINDOWS_RESERVED = new Set([
 ]);
 
 /**
- * Replace control characters in a string:
+ * Replace control characters in a string. `\p{Cc}` covers the full Unicode
+ * "Control" general category: C0 (U+0000–U+001F), DEL (U+007F), and C1
+ * (U+0080–U+009F). U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are
+ * NOT in Cc — they are handled later by the whitespace-collapse step.
+ *
  * - U+007F (DEL): hard-delete (returns empty string for this char)
- * - U+0000–U+001F excluding standard whitespace (U+0009 tab, U+000A LF,
- *   U+000C FF, U+000D CR): replace with a space so adjacent words don't merge.
- * Standard whitespace is left intact to be collapsed in a later step.
+ * - Standard whitespace (U+0009 tab, U+000A LF, U+000C FF, U+000D CR):
+ *   left intact to be collapsed in a later step.
+ * - All other Cc code points: replace with a space so adjacent words don't
+ *   merge.
  */
 function replaceControls(s: string): string {
   return s.replace(/\p{Cc}/gu, (ch) => {
@@ -111,7 +117,7 @@ export async function atomicWriteFile(
   filePath: string,
   data: string | Uint8Array,
 ): Promise<void> {
-  const rand = Math.random().toString(36).slice(2, 8).padEnd(6, "0");
+  const rand = randomBytes(4).toString("hex");
   const tmp = join(
     dirname(filePath),
     `${basename(filePath)}.part-${process.pid}-${rand}`,

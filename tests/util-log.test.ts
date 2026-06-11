@@ -87,6 +87,36 @@ describe("createRedactor", () => {
     const r = createRedactor([]);
     expect(r.redact("plain clean text")).toBe("plain clean text");
   });
+
+  it("masks longer overlapping secret fully — no fragment leaks", () => {
+    // "supertoken1234" contains "token123" as a prefix; if the shorter secret
+    // were replaced first the remainder "super****" would leak part of the
+    // longer secret.  Sorting longest-first prevents this.
+    const r = createRedactor([]);
+    r.add("token123"); // 8 chars — qualifies
+    r.add("supertoken1234"); // 14 chars — longer, should mask first
+    const result = r.redact("auth: supertoken1234");
+    expect(result).toBe("auth: ***");
+    expect(result).not.toContain("token123");
+    expect(result).not.toContain("super");
+  });
+
+  it("substring-in-word: secret matched as raw substring (no word boundaries)", () => {
+    // Documented behaviour: secrets are matched as raw substrings.
+    // "password" appearing inside "mypasswordX" is still redacted.
+    const r = createRedactor([]);
+    r.add("password"); // exactly 8 chars
+    const result = r.redact("value mypasswordXYZ end");
+    // The substring "password" inside "mypasswordXYZ" must be redacted.
+    expect(result).toBe("value my***XYZ end");
+  });
+
+  it("strips query string from URL inside angle brackets, keeping the >", () => {
+    const r = createRedactor([]);
+    const text = "<https://e.com/p?x=1>";
+    const result = r.redact(text);
+    expect(result).toBe("<https://e.com/p?[redacted]>");
+  });
 });
 
 describe("redactor singleton", () => {

@@ -26,11 +26,33 @@ export class AuthError extends CliError {
   }
 }
 
+/**
+ * Returns true when `e` represents a user or programmatic abort
+ * (e.g. `AbortController.abort()`). Recurses into `.cause` because
+ * `fetch()` wraps AbortErrors inside a new Error.
+ *
+ * Intentionally separate from `isTimeoutError`: user-abort means
+ * "stop the run"; timeout is retryable.
+ */
 export function isAbortError(e: unknown): boolean {
   if (e instanceof Error) {
     if (e.name === "AbortError") return true;
-    if (e instanceof DOMException && e.code === DOMException.ABORT_ERR)
-      return true;
+    if (e.cause !== undefined) return isAbortError(e.cause);
+  }
+  return false;
+}
+
+/**
+ * Returns true when `e` represents a timeout thrown by
+ * `AbortSignal.timeout()` (name === "TimeoutError"). Recurses into
+ * `.cause` for the same reason as `isAbortError`.
+ *
+ * Intentionally separate from `isAbortError`: timeouts are retryable.
+ */
+export function isTimeoutError(e: unknown): boolean {
+  if (e instanceof Error) {
+    if (e.name === "TimeoutError") return true;
+    if (e.cause !== undefined) return isTimeoutError(e.cause);
   }
   return false;
 }

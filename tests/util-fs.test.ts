@@ -213,6 +213,20 @@ describe("atomicWriteJson", () => {
     const raw = await readFile(dest, "utf8");
     expect(raw).toBe(JSON.stringify({ a: 1, b: [2, 3] }, null, 2));
   });
+
+  it("round-trips nested unicode content correctly", async () => {
+    const dest = join(tmpDir, "unicode.json");
+    const value = {
+      name: "Привет мир",
+      emoji: "🌍🎉",
+      nested: { greeting: "café", symbols: ["α", "β", "γ"] },
+    };
+    await atomicWriteJson(dest, value);
+    const raw = await readFile(dest, "utf8");
+    expect(JSON.parse(raw)).toEqual(value);
+    // Confirm it is pretty-printed (contains newlines and indentation)
+    expect(raw).toContain("\n  ");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -245,7 +259,12 @@ describe("ensureDir", () => {
 // PART_SUFFIX_PATTERN
 // ---------------------------------------------------------------------------
 describe("PART_SUFFIX_PATTERN", () => {
-  it("matches a valid .part-<pid>-<rand> suffix", () => {
+  it("matches a valid .part-<pid>-<rand> suffix with hex rand", () => {
+    // rand is now crypto.randomBytes(4).toString("hex") — always 8 hex chars
+    expect(PART_SUFFIX_PATTERN.test("file.txt.part-1234-ab12cdef")).toBe(true);
+  });
+
+  it("matches legacy 6-char hex rand for backwards compat", () => {
     expect(PART_SUFFIX_PATTERN.test("file.txt.part-1234-ab12cd")).toBe(true);
   });
 
