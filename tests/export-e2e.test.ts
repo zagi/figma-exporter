@@ -350,4 +350,39 @@ describe.skipIf(!UNZIP)("export e2e — --zip", () => {
     },
     E2E_TIMEOUT,
   );
+
+  it(
+    "zip still written on failure runs; errors.log included in archive if unzip available",
+    async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        // Truncate the document body on file requests to make json download fail.
+        // Use --no-assets to keep the test fast (same pattern as the failing-file test).
+        mock.faults.cutMidBodyTimes("file", 100);
+
+        const code = await runCli([
+          ...exportArgs(),
+          "--no-pdf",
+          "--no-assets",
+          "--zip",
+        ]);
+        expect(code).toBe(1);
+
+        // errors.log exists on disk.
+        const errLog = join(outDir, "errors.log");
+        expect(await pathExists(errLog)).toBe(true);
+
+        // Zip file is written despite the failures.
+        const destZip = `${outDir}.zip`;
+        expect(await pathExists(destZip)).toBe(true);
+
+        // If unzip is available, verify errors.log is among the zip entries.
+        const names = listZip(destZip);
+        expect(names).toContain("errors.log");
+      } finally {
+        logSpy.mockRestore();
+      }
+    },
+    E2E_TIMEOUT,
+  );
 });
