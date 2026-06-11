@@ -1,5 +1,10 @@
 import { apiBaseUrl } from "../config/token.js";
-import { ApiError, AuthError, isAbortError } from "../util/errors.js";
+import {
+  ApiError,
+  AuthError,
+  isAbortError,
+  isTimeoutError,
+} from "../util/errors.js";
 import { redactor } from "../util/log.js";
 import { createLimiter, type Limiter } from "./limiter.js";
 import {
@@ -54,8 +59,50 @@ export interface CreateApiOptions {
   headersTimeoutMs?: number;
 }
 
-/** Headers timeout for every attempt. Body timeouts live in `util/download.ts`. */
-const HEADERS_TIMEOUT_MS = 30_000;
+/**
+ * Per-endpoint headers (time-to-first-byte) timeout in milliseconds.
+ *
+ * These are the MAXIMUM times we wait for the server to send its first byte
+ * (not the full body — that lives in `util/download.ts`). The values reflect
+ * how long Figma's API can take to *start* a response for each endpoint class:
+ *
+ *  - /v1/images/:key (render)          → 300 s  — Figma renders PDFs/PNGs server-side;
+ *                                                   large files can take several minutes.
+ *  - /v1/files/:key (full JSON)        → 120 s  — Large files take >30 s to serialise.
+ *  - /v1/files/:key?depth=2 (shallow)  → 120 s  — Same endpoint, shallower parse.
+ *  - /v1/files/:key/meta               → 120 s  — Metadata can still be slow on large files.
+ *  - /v1/files/:key/images (fills)     →  60 s  — Image-fill URL resolution.
+ *  - everything else (me/teams/…)      →  30 s  — Lightweight metadata endpoints.
+ *
+ * Matched in `headersTimeoutFor`. The `CreateApiOptions.headersTimeoutMs`
+ * override keeps ALL existing tests working without change (test seam).
+ */
+const RENDER_HEADERS_TIMEOUT_MS = 300_000;
+const FILE_HEADERS_TIMEOUT_MS = 120_000;
+const FILLS_HEADERS_TIMEOUT_MS = 60_000;
+const DEFAULT_HEADERS_TIMEOUT_MS = 30_000;
+
+/**
+ * Return the appropriate headers (time-to-first-byte) timeout in milliseconds
+ * for the given request path, based on how long Figma's server-side processing
+ * can take for each endpoint class. Query strings are ignored.
+ *
+ * Mirrors the matching approach used by `scopeForPath` (strip `?`, prefix/regex).
+ * Exported for unit tests.
+ */
+export function headersTimeoutFor(path: string): number {
+  // Strip any query string before matching.
+  const p = path.split("?", 1)[0] ?? path;
+  // Render endpoint — can take several minutes for large PDFs.
+  if (/^\/v1\/images\/[^/]+$/.test(p)) return RENDER_HEADERS_TIMEOUT_MS;
+  // Image-fills endpoint — slower than metadata, faster than render.
+  if (/^\/v1\/files\/[^/]+\/images$/.test(p)) return FILLS_HEADERS_TIMEOUT_MS;
+  // Full file JSON (bare key), shallow (?depth=2 stripped), and /meta — all slow.
+  if (/^\/v1\/files\/[^/]+(\/meta)?$/.test(p)) return FILE_HEADERS_TIMEOUT_MS;
+  // Lightweight endpoints: /v1/me, /v1/teams/…, /v1/projects/…
+  return DEFAULT_HEADERS_TIMEOUT_MS;
+}
+
 /** Max times a single request may be re-queued after a 429 before giving up. */
 const MAX_429_REQUEUES = 5;
 /** Fallback Retry-After when the header is missing/unparseable. */
@@ -148,7 +195,10 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
   const limiter = opts.limiter ?? createLimiter({});
   const callerSignal = opts.signal;
   const doFetch = opts.fetchImpl ?? fetch;
-  const headersTimeoutMs = opts.headersTimeoutMs ?? HEADERS_TIMEOUT_MS;
+  // headersTimeoutMs override (test seam): when set, ALL endpoints use this
+  // fixed value. When absent, `attempt` calls `headersTimeoutFor(path)` so
+  // each endpoint class gets its own budget (renders → 300s, etc.).
+  const headersTimeoutOverride = opts.headersTimeoutMs;
 
   // Make sure the token can never leak through a thrown message.
   redactor.add(token);
@@ -175,7 +225,8 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
   async function attempt(path: string, expectJson: boolean): Promise<Response> {
     await limiter.acquire(callerSignal);
 
-    const timeoutSignal = AbortSignal.timeout(headersTimeoutMs);
+    const timeoutMs = headersTimeoutOverride ?? headersTimeoutFor(path);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const signal = callerSignal
       ? AbortSignal.any([callerSignal, timeoutSignal])
       : timeoutSignal;
@@ -329,6 +380,19 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
           if (attemptNo < MAX_ATTEMPTS - 1) {
             await sleep(backoffDelay(attemptNo), callerSignal);
             continue;
+          }
+          // All attempts exhausted. For a TimeoutError (headers timeout fired on
+          // every attempt), augment the message so the user knows the cause and
+          // that rerunning resumes automatically. Preserve the original error
+          // name ("TimeoutError") so existing retry tests stay green.
+          if (isTimeoutError(err) && err instanceof Error) {
+            const augmented = new Error(
+              redactor.redact(
+                `${err.message} (the endpoint took too long — very large files can need several minutes; rerunning resumes automatically)`,
+              ),
+            );
+            augmented.name = err.name;
+            throw augmented;
           }
           throw err;
         }

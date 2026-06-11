@@ -55,6 +55,46 @@ describe("figma-ui constants", () => {
   });
 });
 
+// UNSUPPORTED_BROWSER_TEXT_RE — fast-fail detector for headless environments
+// that lack a real GPU. Verified matches against strings observed in the Figma
+// web app (2026-06-11) and a hard negative to guard against false positives.
+describe("UNSUPPORTED_BROWSER_TEXT_RE", () => {
+  it("matches known unsupported-browser / no-GPU banner texts", () => {
+    expect(ui.UNSUPPORTED_BROWSER_TEXT_RE.test("WebGL is not supported")).toBe(
+      true,
+    );
+    expect(
+      ui.UNSUPPORTED_BROWSER_TEXT_RE.test(
+        "Unsupported browser — please update",
+      ),
+    ).toBe(true);
+    expect(
+      ui.UNSUPPORTED_BROWSER_TEXT_RE.test(
+        "Enable graphics acceleration in your browser settings",
+      ),
+    ).toBe(true);
+    expect(
+      ui.UNSUPPORTED_BROWSER_TEXT_RE.test(
+        "Please update your browser to continue",
+      ),
+    ).toBe(true);
+    // WebGPU variant (future-proof).
+    expect(ui.UNSUPPORTED_BROWSER_TEXT_RE.test("WebGPU is not available")).toBe(
+      true,
+    );
+  });
+
+  it("does NOT match unrelated page text", () => {
+    expect(
+      ui.UNSUPPORTED_BROWSER_TEXT_RE.test("canvas painting tutorial"),
+    ).toBe(false);
+    expect(ui.UNSUPPORTED_BROWSER_TEXT_RE.test("Welcome to Figma")).toBe(false);
+    expect(ui.UNSUPPORTED_BROWSER_TEXT_RE.test("Loading design file…")).toBe(
+      false,
+    );
+  });
+});
+
 // FIG7: the download-timeout message must name BOTH stall causes (org export
 // block AND slow/large file) and the --fig-timeout escape hatch — not a generic
 // "Timeout exceeded".

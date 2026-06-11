@@ -10,6 +10,7 @@ import {
 } from "vitest";
 import {
   createApi,
+  headersTimeoutFor,
   parseRetryAfterMs,
   scopeForPath,
 } from "../src/api/client.js";
@@ -636,5 +637,56 @@ describe("caller-abort classification", () => {
     expect(err).toBe(cancelReason);
     // Must NOT have been retried — fetch called exactly once.
     expect(fetchCalls).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// headersTimeoutFor — per-endpoint headers (time-to-first-byte) timeout table.
+// Values mirror the documented server-side latency for each endpoint class.
+// ---------------------------------------------------------------------------
+describe("headersTimeoutFor", () => {
+  it("render endpoint /v1/images/:key → 300 s (300 000 ms)", () => {
+    expect(headersTimeoutFor("/v1/images/ABCdef123456789")).toBe(300_000);
+  });
+
+  it("render endpoint with query string → 300 s (query stripped)", () => {
+    expect(
+      headersTimeoutFor("/v1/images/ABCdef123456789?ids=1%3A2&format=pdf"),
+    ).toBe(300_000);
+  });
+
+  it("full file JSON /v1/files/:key → 120 s", () => {
+    expect(headersTimeoutFor("/v1/files/ABCdef123456789")).toBe(120_000);
+  });
+
+  it("shallow file /v1/files/:key?depth=2 → 120 s (query stripped)", () => {
+    expect(headersTimeoutFor("/v1/files/ABCdef123456789?depth=2")).toBe(
+      120_000,
+    );
+  });
+
+  it("file meta /v1/files/:key/meta → 120 s", () => {
+    expect(headersTimeoutFor("/v1/files/ABCdef123456789/meta")).toBe(120_000);
+  });
+
+  it("image fills /v1/files/:key/images → 60 s", () => {
+    expect(headersTimeoutFor("/v1/files/ABCdef123456789/images")).toBe(60_000);
+  });
+
+  it("/v1/me → 30 s (lightweight endpoint)", () => {
+    expect(headersTimeoutFor("/v1/me")).toBe(30_000);
+  });
+
+  it("/v1/teams/:id/projects → 30 s (lightweight endpoint)", () => {
+    expect(headersTimeoutFor("/v1/teams/123456789/projects")).toBe(30_000);
+  });
+
+  it("/v1/projects/:id/files → 30 s (lightweight endpoint)", () => {
+    expect(headersTimeoutFor("/v1/projects/proj-1/files")).toBe(30_000);
+  });
+
+  it("unknown path → 30 s fallback", () => {
+    expect(headersTimeoutFor("/v2/something")).toBe(30_000);
+    expect(headersTimeoutFor("/")).toBe(30_000);
   });
 });

@@ -314,11 +314,84 @@ export function createPlaywrightFigDownloader(
       throw new FigAuthError();
     }
 
-    // Wait for the canvas to attach (the heavy editor-load signal).
-    await p.waitForSelector(ui.CANVAS_SELECTOR, {
+    // Wait for the canvas to attach (the heavy editor-load signal), but race it
+    // against a fast-fail check for "unsupported browser / no WebGL" banners.
+    // If Figma renders such a banner (common in headless environments without a
+    // real GPU), we surface a clear error immediately rather than burning the
+    // entire canvasTimeout. If the banner poll itself times out that is just a
+    // no-op — only the canvas timeout matters for forward progress.
+    //
+    // Neither stray promise is allowed to produce an unhandled rejection:
+    //  - the loser of the race has .catch(() => {}) attached;
+    //  - a try/finally cleans up any remaining listener (Playwright handles it).
+    const canvasPromise = p.waitForSelector(ui.CANVAS_SELECTOR, {
       state: "attached",
       timeout: canvasTimeoutMs,
     });
+
+    // Poll the page body for an unsupported-browser/no-GPU error banner.
+    // No timeout of its own: we use the same canvasTimeout budget implicitly
+    // via Promise.race — if the canvas wins first we just ignore this poll.
+    const unsupportedBrowserPromise = p.waitForFunction(
+      (reStr: string) => {
+        const re = new RegExp(reStr, "i");
+        return (
+          (
+            globalThis as unknown as {
+              document: { body?: { innerText?: string } };
+            }
+          ).document.body?.innerText !== undefined &&
+          re.test(
+            (
+              globalThis as unknown as {
+                document: { body: { innerText: string } };
+              }
+            ).document.body.innerText,
+          )
+        );
+      },
+      ui.UNSUPPORTED_BROWSER_TEXT_RE.source,
+      { timeout: 0 }, // no independent timeout — just runs until canvas wins
+    );
+
+    // Race: canvas attach wins → proceed normally; unsupported-browser wins →
+    // throw a clear error; canvas times out → augment with HEADLESS_HINT.
+    // The losing promise gets .catch(() => {}) to suppress unhandled rejections.
+    let canvasWon = false;
+    try {
+      const winner = await Promise.race([
+        canvasPromise.then((v) => ({ tag: "canvas" as const, value: v })),
+        unsupportedBrowserPromise.then((v) => ({
+          tag: "unsupported" as const,
+          value: v,
+        })),
+      ]);
+      canvasWon = winner.tag === "canvas";
+      if (!canvasWon) {
+        // unsupported-browser banner detected — fast-fail with a clear message.
+        canvasPromise.catch(() => {});
+        throw new Error(
+          "figma editor reports an unsupported/GPU-less environment — retry with --headed",
+        );
+      }
+      // Canvas won — suppress any pending unsupported-browser poll rejection.
+      unsupportedBrowserPromise.catch(() => {});
+    } catch (raceErr) {
+      if (!canvasWon) {
+        // Always silence the other promise on any exit path.
+        canvasPromise.catch(() => {});
+        unsupportedBrowserPromise.catch(() => {});
+      }
+      // If the canvas wait timed out, augment with HEADLESS_HINT.
+      if (
+        raceErr instanceof Error &&
+        raceErr.name === "TimeoutError" &&
+        raceErr.message.includes(ui.CANVAS_SELECTOR)
+      ) {
+        throw new Error(`${raceErr.message} — ${ui.HEADLESS_HINT}`);
+      }
+      throw raceErr;
+    }
 
     // Wait for the title to stop being the loading sentinel. Non-fatal: a slow
     // title shouldn't block the download attempt, so a timeout only warns.

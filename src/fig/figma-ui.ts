@@ -91,6 +91,25 @@ export const HEADLESS_WEBGL_ARGS: readonly string[] = [
  */
 export const FIG_MAGIC = "fig-kiwi";
 
+/**
+ * Matches browser/environment banners that the Figma web app renders when WebGL
+ * or hardware acceleration is not available. When this text appears in the page
+ * body we can fast-fail rather than waiting for the full canvas timeout.
+ *
+ * // Verified against figma.com web app 2026-06-11 — update here when Figma's UI changes.
+ */
+export const UNSUPPORTED_BROWSER_TEXT_RE =
+  /webgl|webgpu|unsupported browser|graphics acceleration|update your browser/i;
+
+/**
+ * Hint appended to a canvas-wait timeout error when running headless. Tells the
+ * user both likely causes (GPU absent / file too large) and the fix for each.
+ * PURE (no I/O) so it can be embedded in a thrown Error without any async work.
+ */
+export const HEADLESS_HINT =
+  "the Figma editor did not boot — if running headless, retry with --headed " +
+  "(the editor may need a real GPU); large files may also need a higher --fig-timeout";
+
 /** Minimum plausible `.fig` size; anything ≤ this is almost certainly an error page. */
 export const FIG_MIN_BYTES = 1024;
 
