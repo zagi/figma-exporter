@@ -249,3 +249,36 @@ pnpm tsx scripts/smoke-fig.ts <fileKeyOrUrl> [--headed]
 
 This downloads a single `.fig` to a temp directory, asserts the size and leading
 magic bytes (`fig-kiwi`), and exits 0 on success.
+
+## V2 live smoke
+
+After a real export, run the assertion harness to verify output integrity against
+your actual Figma account data. Three-command workflow:
+
+```bash
+# 1. One-time browser sign-in (saves session for .fig downloads):
+figma-exporter login --browser
+
+# 2. Real export — team URL, .fig enabled, bundled into a zip:
+figma-exporter --team https://www.figma.com/files/team/123456789/Team-Name \
+  --fig --zip --out /tmp/figex-live
+
+# 3. Assert the exported directory and zip:
+pnpm exec tsx scripts/smoke-live.ts /tmp/figex-live --zip /tmp/figex-live.zip
+```
+
+The harness prints a `✔/✘` checklist covering: manifest structure, every recorded
+artifact path on disk, `document.json` parse + `.document.children`, `meta.json` +
+thumbnail magic bytes, PDF page counts via `pdf-lib`, `.fig` size + first-8-bytes
+hex dump (fig-kiwi confirmation), image asset magic-byte/extension matching,
+`errors.log` redaction sanity, and zip integrity via `unzip -t`.
+
+Exit 0 = all checks passed. Exit 1 = one or more checks failed.
+
+**Confirm idempotency** — rerun the export and verify the skip message:
+
+```bash
+figma-exporter --team https://www.figma.com/files/team/123456789/Team-Name \
+  --fig --zip --out /tmp/figex-live
+# expect: "N of N unchanged — skipping (use --force)"
+```
