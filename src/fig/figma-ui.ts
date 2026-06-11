@@ -90,3 +90,70 @@ export const HEADLESS_WEBGL_ARGS: readonly string[] = [
  * format is confirmed across file versions.
  */
 export const FIG_MAGIC = "fig-kiwi";
+
+/** Minimum plausible `.fig` size; anything ≤ this is almost certainly an error page. */
+export const FIG_MIN_BYTES = 1024;
+
+/**
+ * Build the actionable message for a download-event timeout (FIG7). A `.fig`
+ * download can stall for TWO very different reasons, and the user needs to know
+ * both — plus the flag that extends the wait — rather than seeing Playwright's
+ * bare "Timeout exceeded". PURE (no I/O) so it is unit-testable.
+ *
+ *  - The file's org has disabled "Save local copy" / export entirely (an admin
+ *    policy): the menu item never fires a download, so we wait the full window.
+ *  - A very large file simply takes longer to serialize than the current window.
+ */
+export function figDownloadTimeoutMessage(
+  fileKey: string,
+  timeoutMs: number,
+): string {
+  const secs = Math.round(timeoutMs / 1000);
+  return (
+    `fig download timed out after ${secs}s for ${fileKey}: no download started. ` +
+    "This usually means either the file's organization has disabled exporting / " +
+    `"Save local copy" (an admin policy this tool cannot bypass), or the file is ` +
+    "large and slow to generate. If it's a large file, raise the wait with " +
+    "--fig-timeout <seconds>."
+  );
+}
+
+/**
+ * Verify the first bytes of a saved `.fig` candidate (FIG8). PURE — takes the
+ * already-read head bytes + size and returns a verdict, so it can be unit-tested
+ * without a browser. The caller turns a `hard` failure into a thrown Error
+ * (unlink + retry) and surfaces a `soft` warning via the reporter.
+ *
+ * Checks, in order:
+ *  1. Size floor: ≤ {@link FIG_MIN_BYTES} → hard fail (likely an error page).
+ *  2. Leading byte `<` or `{` → hard fail (HTML / JSON error masquerading as a file).
+ *  3. Soft magic: bytes don't start with {@link FIG_MAGIC} → soft warning (kept).
+ */
+export function verifyFigBytes(
+  head: Uint8Array,
+  size: number,
+): { ok: true; softWarning?: string } | { ok: false; error: string } {
+  if (size <= FIG_MIN_BYTES) {
+    return {
+      ok: false,
+      error: `fig download too small (${size} bytes) — likely an error page, not a file`,
+    };
+  }
+  const firstChar = String.fromCharCode(head[0] ?? 0);
+  if (firstChar === "<" || firstChar === "{") {
+    return {
+      ok: false,
+      error: `fig download is not a binary file (starts with "${firstChar}") — got an HTML/JSON error response`,
+    };
+  }
+  const magicLen = FIG_MAGIC.length;
+  let magic = "";
+  for (let i = 0; i < magicLen; i++) magic += String.fromCharCode(head[i] ?? 0);
+  if (magic !== FIG_MAGIC) {
+    return {
+      ok: true,
+      softWarning: `unexpected magic "${magic}" (expected "${FIG_MAGIC}") — keeping anyway`,
+    };
+  }
+  return { ok: true };
+}

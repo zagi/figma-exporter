@@ -131,8 +131,14 @@ export async function downloadToFile(
   let bytes = 0;
 
   // Caller abort → cancel the reader so the in-flight read() rejects.
+  // `reader.cancel(reason)` returns a promise that REJECTS (with the reason)
+  // when the underlying source errors — and this is fire-and-forget, so the
+  // `.catch` is mandatory: without it the abort reason surfaces as an unhandled
+  // promise rejection (an orphaned AbortError/CancelledError), which crashes a
+  // strict test run and logs noise in production. We are already tearing down,
+  // so a cancel rejection carries nothing actionable.
   const onCallerAbort = (): void => {
-    void reader.cancel(callerSignal?.reason);
+    void reader.cancel(callerSignal?.reason).catch(() => {});
   };
   if (callerSignal) {
     callerSignal.addEventListener("abort", onCallerAbort, { once: true });
@@ -147,8 +153,11 @@ export async function downloadToFile(
     return new Promise<ReadResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         // Cancelling makes the pending read() settle; we reject explicitly
-        // here so the stall is reported as a timeout regardless.
-        void reader.cancel(new InactivityError(inactivityMs));
+        // here so the stall is reported as a timeout regardless. The `.catch`
+        // is mandatory — this cancel is fire-and-forget and its promise rejects
+        // with the InactivityError reason, which would otherwise become an
+        // unhandled rejection.
+        void reader.cancel(new InactivityError(inactivityMs)).catch(() => {});
         reject(new InactivityError(inactivityMs));
       }, inactivityMs);
 

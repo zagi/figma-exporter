@@ -46,9 +46,15 @@ export interface CreateApiOptions {
   limiter?: Limiter;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  /**
+   * Override the per-attempt headers (time-to-first-byte) timeout, in ms.
+   * Production never sets this — it exists so the timeout-firing path is unit
+   * testable with a small window (mirrors `inactivityMs` on `downloadToFile`).
+   */
+  headersTimeoutMs?: number;
 }
 
-/** Headers timeout for every attempt. Body timeouts are deferred to phase 5. */
+/** Headers timeout for every attempt. Body timeouts live in `util/download.ts`. */
 const HEADERS_TIMEOUT_MS = 30_000;
 /** Max times a single request may be re-queued after a 429 before giving up. */
 const MAX_429_REQUEUES = 5;
@@ -142,6 +148,7 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
   const limiter = opts.limiter ?? createLimiter({});
   const callerSignal = opts.signal;
   const doFetch = opts.fetchImpl ?? fetch;
+  const headersTimeoutMs = opts.headersTimeoutMs ?? HEADERS_TIMEOUT_MS;
 
   // Make sure the token can never leak through a thrown message.
   redactor.add(token);
@@ -168,7 +175,7 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
   async function attempt(path: string, expectJson: boolean): Promise<Response> {
     await limiter.acquire(callerSignal);
 
-    const timeoutSignal = AbortSignal.timeout(HEADERS_TIMEOUT_MS);
+    const timeoutSignal = AbortSignal.timeout(headersTimeoutMs);
     const signal = callerSignal
       ? AbortSignal.any([callerSignal, timeoutSignal])
       : timeoutSignal;

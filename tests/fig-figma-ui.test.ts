@@ -54,3 +54,66 @@ describe("figma-ui constants", () => {
     expect(ui.FIG_MAGIC).toBe("fig-kiwi");
   });
 });
+
+// FIG7: the download-timeout message must name BOTH stall causes (org export
+// block AND slow/large file) and the --fig-timeout escape hatch — not a generic
+// "Timeout exceeded".
+describe("figDownloadTimeoutMessage (FIG7)", () => {
+  it("names both causes, the file key, the elapsed seconds, and the flag", () => {
+    const msg = ui.figDownloadTimeoutMessage("ABC123", 120_000);
+    expect(msg).toContain("ABC123");
+    expect(msg).toContain("120s");
+    // Cause 1: org/admin export block.
+    expect(msg).toMatch(/organization|admin|disabled/i);
+    expect(msg).toMatch(/Save local copy|export/i);
+    // Cause 2: large/slow file.
+    expect(msg).toMatch(/large|slow/i);
+    // Escape hatch.
+    expect(msg).toContain("--fig-timeout");
+  });
+});
+
+// FIG8: .fig byte verification — size floor (>1024), HTML/JSON leading-byte
+// sniff (hard fail), soft fig-kiwi magic (kept with a warning).
+describe("verifyFigBytes (FIG8)", () => {
+  const big = (lead: number[]): Uint8Array => {
+    const buf = new Uint8Array(2048);
+    for (let i = 0; i < lead.length; i++) buf[i] = lead[i] as number;
+    return buf;
+  };
+  const figKiwi = (): Uint8Array => {
+    const head = [..."fig-kiwi"].map((c) => c.charCodeAt(0));
+    return big(head);
+  };
+
+  it("rejects a file at/below the 1024-byte floor as too small", () => {
+    const r = ui.verifyFigBytes(figKiwi(), 1024);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/too small/);
+  });
+
+  it("rejects an HTML error page (leading '<') as not-binary", () => {
+    const r = ui.verifyFigBytes(big(["<".charCodeAt(0)]), 5000);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/not a binary file/);
+  });
+
+  it("rejects a JSON error body (leading '{') as not-binary", () => {
+    const r = ui.verifyFigBytes(big(["{".charCodeAt(0)]), 5000);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/not a binary file/);
+  });
+
+  it("accepts real fig-kiwi bytes with NO soft warning", () => {
+    const r = ui.verifyFigBytes(figKiwi(), 5000);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.softWarning).toBeUndefined();
+  });
+
+  it("accepts unexpected-magic binary bytes but flags a soft warning (kept)", () => {
+    // Leading byte 0x9a — not '<'/'{', not fig-kiwi → soft warning, still ok.
+    const r = ui.verifyFigBytes(big([0x9a, 0x00, 0x01]), 5000);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.softWarning).toMatch(/unexpected magic/);
+  });
+});

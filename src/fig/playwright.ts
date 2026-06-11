@@ -361,7 +361,20 @@ export function createPlaywrightFigDownloader(
     await p.waitForTimeout(ui.POST_TYPE_SETTLE_MS);
     await p.keyboard.press("Enter");
 
-    const download = await downloadPromise;
+    // A download-event timeout has two likely causes (org export-block or a
+    // large/slow file) — surface BOTH plus --fig-timeout instead of Playwright's
+    // bare "Timeout exceeded" (FIG7). Playwright names timeouts "TimeoutError".
+    let download: Awaited<typeof downloadPromise>;
+    try {
+      download = await downloadPromise;
+    } catch (err) {
+      if (err instanceof Error && err.name === "TimeoutError") {
+        throw new Error(
+          ui.figDownloadTimeoutMessage(fileKey, downloadTimeoutMs),
+        );
+      }
+      throw err;
+    }
 
     // Save to a sweepable part file, then verify before the final rename. Any
     // verification failure unlinks the part file (so a retry/next run doesn't
@@ -376,31 +389,14 @@ export function createPlaywrightFigDownloader(
 
       const { stat } = await import("node:fs/promises");
       const size = (await stat(partPath)).size;
-      if (size <= 1024) {
-        throw new Error(
-          `fig download too small (${size} bytes) — likely an error page, not a file`,
-        );
-      }
 
-      // Sniff the first bytes. An HTML ('<') or JSON ('{') leading byte means
-      // the browser saved an error page/response masquerading as a .fig.
+      // Verify the bytes (size floor + HTML/JSON sniff + soft magic) via the
+      // pure helper so the policy lives in one testable place (FIG8).
       const fh = await readFile(partPath);
-      const first8 = hexPreview(fh, 8);
-      detail(`fig: ${fileKey} first 8 bytes: ${first8}`);
-      const firstChar = fh.subarray(0, 1).toString("latin1");
-      if (firstChar === "<" || firstChar === "{") {
-        throw new Error(
-          `fig download is not a binary file (starts with "${firstChar}") — got an HTML/JSON error response`,
-        );
-      }
-
-      // SOFT magic check: warn (don't fail) if the bytes aren't fig-kiwi.
-      const magic = fh.subarray(0, ui.FIG_MAGIC.length).toString("latin1");
-      if (magic !== ui.FIG_MAGIC) {
-        detail(
-          `fig: ${fileKey} unexpected magic "${magic}" (expected "${ui.FIG_MAGIC}") — keeping anyway`,
-        );
-      }
+      detail(`fig: ${fileKey} first 8 bytes: ${hexPreview(fh, 8)}`);
+      const verdict = ui.verifyFigBytes(fh, size);
+      if (!verdict.ok) throw new Error(verdict.error);
+      if (verdict.softWarning) detail(`fig: ${fileKey} ${verdict.softWarning}`);
 
       await rename(partPath, destPath);
       return { bytes: size };

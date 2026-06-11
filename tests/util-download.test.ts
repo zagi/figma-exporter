@@ -159,4 +159,42 @@ describe("downloadToFile — cancellation", () => {
     ).rejects.toBe(reason);
     await noPartFiles();
   });
+
+  // Regression (R2): aborting WHILE the body is streaming must not orphan the
+  // `reader.cancel(reason)` rejection. Before the fix, that fire-and-forget
+  // cancel rejected with the abort reason and surfaced as an unhandled
+  // rejection (a flaky DOMException/AbortError) that could crash the suite.
+  it("aborts mid-stream without emitting an unhandled rejection; tmp gone", async () => {
+    const dest = path.join(dir, "midabort.png");
+    // Serve a prefix then stall, so the download is genuinely in-flight when we
+    // abort (rather than already complete).
+    mock.faults.cdnStallAfter("midabort", 4);
+
+    const seen: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      seen.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const ac = new AbortController();
+      const reason = new Error("mid-stream abort");
+      const p = downloadToFile(mock.cdnThumbUrl("midabort"), dest, {
+        signal: ac.signal,
+        inactivityMs: 10_000,
+      });
+      // Let the request reach the server and start streaming, then abort.
+      await new Promise((r) => setTimeout(r, 50));
+      ac.abort(reason);
+
+      await expect(p).rejects.toBe(reason);
+      // Drain a few macrotasks so any orphaned cancel rejection would surface.
+      await new Promise((r) => setTimeout(r, 50));
+      await Promise.resolve();
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+
+    expect(seen).toEqual([]);
+    await noPartFiles();
+  });
 });
