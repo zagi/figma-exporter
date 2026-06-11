@@ -115,6 +115,45 @@ describe("exportFile — step isolation", () => {
   });
 });
 
+describe("exportFile — orphaned directory warning", () => {
+  it("warns when a file is renamed and a collision with the new dir occurs", async () => {
+    const ctx = await ctxWithManifest();
+    const f = file();
+
+    // First export: create the file in its original location.
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(f.dir, { recursive: true });
+    await ctx.manifest.beginFile(f);
+
+    // Simulate a rename by creating a new planned file with a different dir
+    // but same key, with the new dir already existing.
+    const { mkdir: mkdir2 } = await import("node:fs/promises");
+    const newDir = path.join(outRoot, "F-renamed");
+    await mkdir2(newDir, { recursive: true });
+    const renamed = plannedFor(FILE_KEYS.components, "Components", newDir, {
+      thumbnailUrl: mock.cdnThumbUrl("ef"),
+    });
+
+    const result = await exportFile(ctx, renamed);
+
+    // Should complete successfully despite the orphaned dir.
+    expect(result.artifacts.meta).toBe("done");
+    expect(result.artifacts.thumbnail).toBe("done");
+    expect(result.artifacts.json).toBe("done");
+
+    // The reporter (RecordingReporter) should have recorded the orphaned dir warning.
+    const reporter = ctx.report as RecordingReporter;
+    expect(
+      reporter.warns.some(
+        (w) =>
+          w.includes("orphaned directory") &&
+          w.includes(f.dir) &&
+          w.includes(newDir),
+      ),
+    ).toBe(true);
+  });
+});
+
 describe("exportFile — cancellation", () => {
   it("rejects and writes no further artifacts when aborted before running", async () => {
     const ac = new AbortController();

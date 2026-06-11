@@ -98,10 +98,15 @@ export async function exportFile(
   throwIfAborted(ctx.signal);
 
   await ensureDir(file.dir);
-  const { renamedFrom } = await ctx.manifest.beginFile(file);
+  const { renamedFrom, orphanedDir } = await ctx.manifest.beginFile(file);
   if (renamedFrom !== undefined) {
     ctx.report.warn(
       `${file.name}: moved existing output ${renamedFrom} → ${file.dir}`,
+    );
+  }
+  if (orphanedDir !== undefined) {
+    ctx.report.warn(
+      `${file.name}: orphaned directory at ${orphanedDir} (new directory ${file.dir} already exists)`,
     );
   }
 

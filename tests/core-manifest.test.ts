@@ -182,7 +182,7 @@ describe("beginFile — directory rename", () => {
     expect(await m.isFresh(renamed, "meta")).toBe(true);
   });
 
-  it("does NOT rename when the new dir already exists (collision) → no renamedFrom", async () => {
+  it("does NOT rename when the new dir already exists (collision) → orphanedDir returned", async () => {
     const m = await openManifest(outRoot);
     const oldFile = planned("KEY1234567890abcd", "Old Name");
     await mkdir(oldFile.dir, { recursive: true });
@@ -193,8 +193,9 @@ describe("beginFile — directory rename", () => {
     await mkdir(renamed.dir, { recursive: true });
     await writeFile(path.join(renamed.dir, "sentinel"), "x");
 
-    const { renamedFrom } = await m.beginFile(renamed);
+    const { renamedFrom, orphanedDir } = await m.beginFile(renamed);
     expect(renamedFrom).toBeUndefined();
+    expect(orphanedDir).toBe(oldFile.dir);
     // Old dir is left as an orphan (still present).
     const orphan = await stat(oldFile.dir);
     expect(orphan.isDirectory()).toBe(true);

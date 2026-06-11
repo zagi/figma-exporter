@@ -194,9 +194,10 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
 
   async function beginFile(
     file: PlannedFile,
-  ): Promise<{ renamedFrom?: string }> {
+  ): Promise<{ renamedFrom?: string; orphanedDir?: string }> {
     const existing = doc.files[file.key];
     let renamedFrom: string | undefined;
+    let orphanedDir: string | undefined;
 
     if (existing && existing.dir !== file.dir) {
       const oldDir = existing.dir;
@@ -220,9 +221,11 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
             // as an orphan; the new dir will be populated fresh.
             renamedFrom = undefined;
           }
+        } else if (oldExists && newExists) {
+          // Collision: both old and new exist — cannot rename, so mark old as orphaned.
+          orphanedDir = oldDir;
         }
-        // If newExists (collision) we do NOT rename — the caller warns and the
-        // existing new dir is reused/overwritten per-artifact.
+        // If oldExists is false, there's nothing to move or orphan.
       }
     }
 
@@ -245,7 +248,10 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
     };
 
     await save();
-    return renamedFrom === undefined ? {} : { renamedFrom };
+    return {
+      ...(renamedFrom !== undefined ? { renamedFrom } : {}),
+      ...(orphanedDir !== undefined ? { orphanedDir } : {}),
+    };
   }
 
   async function markDone(

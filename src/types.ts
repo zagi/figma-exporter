@@ -172,9 +172,13 @@ export interface ManifestStore {
    * Reconcile the manifest with `file` before its steps run: handle a directory
    * rename (key seen under a different dir), clear artifacts if `lastModified`
    * changed, and upsert name/dir/lastModified. Returns `renamedFrom` (the old
-   * absolute dir) when a rename happened, for reporting.
+   * absolute dir) when a rename happened, and `orphanedDir` (the old absolute dir
+   * left behind due to a collision) when the new dir already existed, both for
+   * reporting.
    */
-  beginFile(file: PlannedFile): Promise<{ renamedFrom?: string }>;
+  beginFile(
+    file: PlannedFile,
+  ): Promise<{ renamedFrom?: string; orphanedDir?: string }>;
   /** Record a produced artifact and persist. */
   markDone(key: string, kind: ArtifactKind, info?: MarkDoneInfo): Promise<void>;
   /** Record an intentionally-skipped artifact (with reason) and persist. */
