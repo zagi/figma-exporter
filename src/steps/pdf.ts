@@ -33,8 +33,18 @@ import { downloadToFile } from "../util/download.js";
 import { CancelledError, isAbortError } from "../util/errors.js";
 import { atomicWriteFile, ensureDir, sanitizeName } from "../util/fs.js";
 
-/** Default cap: above this total of part bytes we keep parts unmerged. */
-const DEFAULT_MAX_MERGE_BYTES = 1_500_000_000;
+/**
+ * Default merge cap: 400 MB of summed part bytes.
+ *
+ * Memory math: pdf-lib holds the DECODED object graph of every loaded part
+ * (~2-3× the raw part bytes) PLUS the full output Uint8Array in memory at
+ * save() time.  The "summed parts" total is therefore only a PROXY for the
+ * actual heap impact — the real peak is 3-4× higher.  400 MB is deliberately
+ * conservative so a typical run stays well under 1.5 GB RSS even with 3×
+ * overhead.  Users exporting very large files can raise it with
+ * --pdf-merge-cap <mb>.
+ */
+const DEFAULT_MAX_MERGE_BYTES = 400_000_000;
 
 /** Top-level node types that each become their own PDF page (a frame). */
 const RENDERABLE_TYPES: ReadonlySet<string> = new Set([
@@ -61,7 +71,14 @@ export interface Renderables {
 }
 
 export type PdfResult =
-  | { bytes: number; pages: number; skippedFrames: number; merged: boolean }
+  | {
+      bytes: number;
+      pages: number;
+      skippedFrames: number;
+      merged: boolean;
+      /** Only present when merged:false — user-facing note naming the flag. */
+      capNote?: string;
+    }
   | { skipped: string };
 
 /**
@@ -202,21 +219,42 @@ export async function runPdfStep(
     const partPath = `${partsDir}/${padIndex(i, renderable.length)}-${safeId(
       entry.target.nodeId,
     )}.pdf`;
-    await downloadToFile(entry.url, partPath, { signal: ctx.signal });
-    partFiles.push(partPath);
+    try {
+      await downloadToFile(entry.url, partPath, { signal: ctx.signal });
+      partFiles.push(partPath);
+    } catch (err) {
+      rethrowIfCancelled(err);
+      // A CDN failure for one part costs one page, not the whole render budget.
+      skippedFrames += 1;
+      ctx.report.warn(
+        `pdf: download failed for "${entry.target.nodeName}", skipped: ${String(err instanceof Error ? err.message : err)}`,
+      );
+    }
   }
 
   // 4. Merge-cap check: if the parts are huge, keep them unmerged on disk.
   const sizes = await Promise.all(partFiles.map((p) => fileSize(p)));
   const totalBytes = sizes.reduce((a, b) => a + b, 0);
   if (totalBytes > maxMergeBytes) {
+    const mb = Math.round(maxMergeBytes / 1_000_000);
+    // Surface the flag name so the user knows how to raise the cap.
+    // Known follow-up: a resume of this kept-unmerged state would re-render
+    // the parts (the manifest records no `path`, so isFresh returns false).
+    // Full resume-of-unmerged support is tracked for a later phase.
     return {
       bytes: totalBytes,
       pages: partFiles.length,
       skippedFrames,
       merged: false,
+      capNote: `parts kept unmerged (exceeds ${mb}MB merge cap — raise with --pdf-merge-cap)`,
     };
   }
+
+  // Track whether this run wrote a merged output file so we never delete a
+  // PDF that was produced by a PRIOR run (only clean up our own output on
+  // failure).
+  const dest = `${file.dir}/${sanitizeName(file.name)}.pdf`;
+  let wroteOutput = false;
 
   // 5. Incremental merge: load each part, copy its pages, release the source.
   const out = await PDFDocument.create();
@@ -253,17 +291,21 @@ export async function runPdfStep(
   }
 
   // No part survived the merge (all corrupt) → skip + clean up residue.
+  // Only remove the output pdf if THIS run wrote it (never touch a prior
+  // run's merged file — it may still be valid and the user can resume).
   if (mergedPages === 0) {
     await rm(partsDir, { recursive: true, force: true });
-    await safeRemove(`${file.dir}/${sanitizeName(file.name)}.pdf`);
+    if (wroteOutput) {
+      await safeRemove(dest);
+    }
     return { skipped: "no renderable content (all renders failed)" };
   }
 
   // 6. Save the merged PDF atomically, then drop the parts directory.
   throwIfAborted(ctx.signal);
   const outBytes = await out.save();
-  const dest = `${file.dir}/${sanitizeName(file.name)}.pdf`;
   await atomicWriteFile(dest, outBytes);
+  wroteOutput = true;
   await rm(partsDir, { recursive: true, force: true });
 
   return {

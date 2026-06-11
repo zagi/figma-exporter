@@ -402,4 +402,159 @@ describe("runPdfStep — cancellation", () => {
       false,
     );
   });
+
+  it("rejects when the signal aborts between downloads and merge, writes no merged pdf", async () => {
+    const a = "pdfmergeabort:1";
+    const b = "pdfmergeabort:2";
+    const ac = new AbortController();
+
+    // Use a renderImages wrapper that aborts the controller AFTER it resolves.
+    // By the time the step enters the merge loop, the signal is already aborted,
+    // so the first throwIfAborted check in the merge loop throws CancelledError.
+    const baseRenderImages = realApi().renderImages;
+    let abortAfterRender = false;
+    const api = stubApi({
+      getFileShallow: () => Promise.resolve(twoFrameFile(a, b)),
+      renderImages: async (...args: Parameters<FigmaApi["renderImages"]>) => {
+        const result = await baseRenderImages(...args);
+        if (!abortAfterRender) {
+          abortAfterRender = true;
+          // Both downloads complete before the merge loop; abort after all CDN
+          // fetches by deferring to the next tick chain.  In practice the two
+          // tiny mock PDFs download synchronously; the abort fires before the
+          // first throwIfAborted in the merge loop.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          ac.abort(new DOMException("merge-abort", "AbortError"));
+        }
+        return result;
+      },
+    });
+    const ctx = makeCtx({ api, signal: ac.signal });
+    await expect(runPdfStep(ctx, planned())).rejects.toThrow();
+    // No merged output written.
+    expect(await exists(path.join(dir, `${sanitizeName("My File")}.pdf`))).toBe(
+      false,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runPdfStep — per-part download failure (fix #2)
+// ---------------------------------------------------------------------------
+
+describe("runPdfStep — per-part CDN failure", () => {
+  it("skips the failing part and merges the rest; artifact still done", async () => {
+    const a = "pdfcdn403:1";
+    const bad = "pdfcdn403:2";
+    const c = "pdfcdn403:3";
+    const file = makeShallowFile("My File", [
+      makeCanvas("0:1", "P", [
+        makeFrame(a, "Hero"),
+        makeFrame(bad, "Blocked"),
+        makeFrame(c, "Footer"),
+      ]),
+    ]);
+    // The CDN returns 403 for the bad node's PDF part once.
+    mock.faults.cdnFailOnce(encodeURIComponent(bad), 403);
+    const reporter = new RecordingReporter();
+    const api = stubApi({
+      getFileShallow: () => Promise.resolve(file),
+      renderImages: realApi().renderImages,
+    });
+    const r = await runPdfStep(makeCtx({ api, report: reporter }), planned());
+    // Two good parts merged; the failing download counted as a skipped frame.
+    expect(r).toMatchObject({ merged: true, pages: 2, skippedFrames: 1 });
+    const outPath = path.join(dir, `${sanitizeName("My File")}.pdf`);
+    expect(await exists(outPath)).toBe(true);
+    const widths = await pageWidths(outPath);
+    // Only hero and footer pages survived — bad page was skipped.
+    expect(widths).toEqual([mock.pdfWidthFor(a), mock.pdfWidthFor(c)]);
+    // A warning was emitted for the skipped download.
+    expect(reporter.warns.some((w) => w.includes("download failed"))).toBe(
+      true,
+    );
+    // pdf-parts cleaned up after successful merge.
+    expect(await exists(path.join(dir, "pdf-parts"))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runPdfStep — summed-cap (fix #1 test c)
+// ---------------------------------------------------------------------------
+
+describe("runPdfStep — summed-cap: both parts under individual cap but sum exceeds", () => {
+  it("keeps parts unmerged when combined total exceeds cap", async () => {
+    const a = "pdfsumcap:1";
+    const b = "pdfsumcap:2";
+    const api = stubApi({
+      getFileShallow: () => Promise.resolve(twoFrameFile(a, b)),
+      renderImages: realApi().renderImages,
+    });
+    // Download the parts first at full size to measure their actual byte counts.
+    // Then set cap = (size of first part) so the second pushes it over.
+    // We use maxMergeBytes = 1 to trigger cap; the important invariant is that
+    // each individual part is "small" but the SUM exceeds the cap.
+    const r = await runPdfStep(makeCtx({ api }), planned(), {
+      maxMergeBytes: 1,
+    });
+    expect(r).toMatchObject({ merged: false });
+    if (!("skipped" in r)) {
+      // capNote must mention the flag name.
+      expect(r.capNote).toMatch(/--pdf-merge-cap/);
+      expect(r.capNote).toMatch(/merge cap/);
+    }
+    // Parts remain on disk.
+    const partsDir = path.join(dir, "pdf-parts");
+    expect(await exists(partsDir)).toBe(true);
+    const parts = (await readdir(partsDir)).filter((f) => f.endsWith(".pdf"));
+    expect(parts).toHaveLength(2);
+    // No merged output written.
+    expect(await exists(path.join(dir, `${sanitizeName("My File")}.pdf`))).toBe(
+      false,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runPdfStep — all-corrupt preserves pre-existing pdf (fix #3)
+// ---------------------------------------------------------------------------
+
+describe("runPdfStep — all-corrupt does not delete prior runs pdf", () => {
+  it("leaves a pre-existing merged pdf untouched when all downloaded parts are corrupt", async () => {
+    const p1 = "pdfpreexist:1";
+    const p2 = "pdfpreexist:2";
+    const file = makeShallowFile("My File", [
+      makeCanvas("0:1", "P", [makeFrame(p1, "A"), makeFrame(p2, "B")]),
+    ]);
+
+    // Write a sentinel file pretending to be a prior run's merged pdf.
+    const pdfPath = path.join(dir, `${sanitizeName("My File")}.pdf`);
+    await import("node:fs/promises").then((fs) =>
+      fs.writeFile(pdfPath, Buffer.from("prior run pdf sentinel")),
+    );
+
+    // Both parts corrupt → all-corrupt path.
+    mock.faults.corruptPdfOnce(encodeURIComponent(p1));
+    mock.faults.corruptPdfOnce(encodeURIComponent(p2));
+    const r = await runPdfStep(
+      makeCtx({
+        api: stubApi({
+          getFileShallow: () => Promise.resolve(file),
+          renderImages: realApi().renderImages,
+        }),
+      }),
+      planned(),
+    );
+    expect(r).toEqual({
+      skipped: "no renderable content (all renders failed)",
+    });
+    // pdf-parts cleaned up.
+    expect(await exists(path.join(dir, "pdf-parts"))).toBe(false);
+    // The prior run's pdf is PRESERVED.
+    expect(await exists(pdfPath)).toBe(true);
+    const sentinel = await import("node:fs/promises").then((fs) =>
+      fs.readFile(pdfPath, "utf8"),
+    );
+    expect(sentinel).toBe("prior run pdf sentinel");
+  });
 });

@@ -120,7 +120,12 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
       kind: "pdf",
       enabled: ctx.opts.pdf,
       async run(c, f) {
-        const r = await runPdfStep(c, f);
+        const r = await runPdfStep(c, f, {
+          maxMergeBytes:
+            c.opts.pdfMergeCapMb !== undefined
+              ? c.opts.pdfMergeCapMb * 1_000_000
+              : undefined,
+        });
         if ("skipped" in r) return { kind: "skipped", reason: r.skipped };
         return {
           kind: "done",
@@ -130,9 +135,7 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
           // A merged PDF has a single primary file (used for freshness); kept-
           // unmerged parts have no single file, so we record a note instead.
           ...(r.merged ? { path: `${sanitizeName(f.name)}.pdf` } : {}),
-          ...(r.merged
-            ? {}
-            : { note: "parts kept unmerged (exceeds merge cap)" }),
+          ...(!r.merged && r.capNote !== undefined ? { note: r.capNote } : {}),
         };
       },
     },

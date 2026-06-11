@@ -236,6 +236,54 @@ describe("resolveRunOptions — artifact flags & out", () => {
 });
 
 // ---------------------------------------------------------------------------
+// resolveRunOptions — --pdf-merge-cap flag (fix #1 test d)
+// ---------------------------------------------------------------------------
+
+describe("resolveRunOptions — --pdf-merge-cap", () => {
+  it("defaults to undefined (step uses its own 400 MB default)", () => {
+    const r = run({ team: [TEAM_URL] });
+    expect(r.opts.pdfMergeCapMb).toBeUndefined();
+  });
+
+  it("parses a valid integer ≥ 50", () => {
+    const r = run({ team: [TEAM_URL], pdfMergeCap: "200" });
+    expect(r.opts.pdfMergeCapMb).toBe(200);
+  });
+
+  it("accepts exactly the minimum (50 MB)", () => {
+    const r = run({ team: [TEAM_URL], pdfMergeCap: "50" });
+    expect(r.opts.pdfMergeCapMb).toBe(50);
+  });
+
+  it("rejects a value below 50 with CliError 2", () => {
+    try {
+      run({ team: [TEAM_URL], pdfMergeCap: "49" });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("50");
+    }
+  });
+
+  it("rejects a non-numeric value with CliError 2", () => {
+    try {
+      run({ team: [TEAM_URL], pdfMergeCap: "big" });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("--pdf-merge-cap");
+    }
+  });
+
+  it("passes pdfMergeCapMb into ResolvedOptions when provided", () => {
+    const r = run({ team: [TEAM_URL], pdfMergeCap: "800" });
+    expect(r.opts.pdfMergeCapMb).toBe(800);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // runPipeline calls reporter.abort when runExport rejects
 // ---------------------------------------------------------------------------
 

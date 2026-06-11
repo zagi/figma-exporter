@@ -47,6 +47,8 @@ const CONCURRENCY_MAX = 8;
 const DEFAULT_RPM = 10;
 const RPM_MIN = 5;
 const RPM_MAX = 30;
+const DEFAULT_PDF_MERGE_CAP_MB = 400;
+const PDF_MERGE_CAP_MIN_MB = 50;
 
 /** Raw flag values exactly as Commander hands them back. */
 export interface RawFlags {
@@ -62,6 +64,8 @@ export interface RawFlags {
   concurrency?: string;
   rpm?: string;
   yes?: boolean;
+  /** Raw string from --pdf-merge-cap <mb>; validated in resolveRunOptions. */
+  pdfMergeCap?: string;
 }
 
 /** Result of resolving flags against config + env (no token, no I/O). */
@@ -178,6 +182,27 @@ export function resolveRunOptions(
     "--rpm",
   );
 
+  // --pdf-merge-cap: must be an integer ≥ 50; below-minimum is a usage error
+  // (not a silent clamp) because a very low cap will always keep parts unmerged
+  // and is almost certainly a mistake.
+  let pdfMergeCapMb: number | undefined;
+  if (rawFlags.pdfMergeCap !== undefined && rawFlags.pdfMergeCap !== "") {
+    if (!/^-?\d+$/.test(rawFlags.pdfMergeCap.trim())) {
+      throw new CliError(
+        `--pdf-merge-cap must be an integer (got "${rawFlags.pdfMergeCap}")`,
+        2,
+      );
+    }
+    const capMb = Number.parseInt(rawFlags.pdfMergeCap, 10);
+    if (capMb < PDF_MERGE_CAP_MIN_MB) {
+      throw new CliError(
+        `--pdf-merge-cap must be ≥ ${PDF_MERGE_CAP_MIN_MB} MB (got ${capMb})`,
+        2,
+      );
+    }
+    pdfMergeCapMb = capMb;
+  }
+
   const outFromFlag = rawFlags.out !== undefined;
   const out =
     rawFlags.out !== undefined ? expandTilde(rawFlags.out) : DEFAULT_OUT;
@@ -198,6 +223,7 @@ export function resolveRunOptions(
     force: rawFlags.force === true,
     concurrency,
     rpm,
+    ...(pdfMergeCapMb !== undefined ? { pdfMergeCapMb } : {}),
   };
 
   return { opts, teamRefs, fileRefs, selection, outFromFlag, yes };
@@ -348,6 +374,10 @@ export function registerExportCommand(program: Command): void {
       String(DEFAULT_RPM),
     )
     .option("--yes", "non-interactive: accept defaults, export all, no prompts")
+    .option(
+      "--pdf-merge-cap <mb>",
+      `max summed PDF part size before keeping parts unmerged (≥ ${PDF_MERGE_CAP_MIN_MB} MB, default ${DEFAULT_PDF_MERGE_CAP_MB})`,
+    )
     .action(async (rawFlags: RawFlags) => {
       const exitCode = await runExportAction(rawFlags);
       // Propagate a non-zero pipeline exit code through commander → runCli by

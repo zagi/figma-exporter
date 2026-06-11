@@ -112,6 +112,12 @@ export interface ResolvedOptions {
   force: boolean;
   concurrency: number;
   rpm: number;
+  /**
+   * Maximum total of part bytes before the PDF step keeps parts unmerged.
+   * Expressed in megabytes (whole number); undefined → the step uses its own
+   * default (400 MB).  Set via --pdf-merge-cap.
+   */
+  pdfMergeCapMb?: number;
 }
 
 /** Progress sink. Phase 6 swaps in a richer wizard reporter. */
