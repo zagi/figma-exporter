@@ -6,8 +6,12 @@
  *  - Sequential requests (rate-limit friendly — no parallel fan-out).
  *  - Failure isolation: a single bad team/project/file pushes a warning and
  *    continues rather than aborting the whole run.
- *  - Only throws (CliError exit 2) when EVERY requested ref failed and at
- *    least one was requested.
+ *  - Cancellation propagates: AbortError / CancelledError are re-thrown
+ *    immediately from every catch block.
+ *  - Throws DiscoveryError (exit 2) when refs were requested, at least one
+ *    API call failed, and zero files were discovered across all refs.
+ *  - Informational warnings (e.g. empty team) are separated from failure
+ *    warnings so the throw condition only fires on actual API errors.
  *  - Deterministic ordering: teams in input order, projects and files in API
  *    response order.
  */
@@ -19,18 +23,32 @@ import type {
   DiscoveredTeam,
   DiscoveredTree,
 } from "../types.js";
-import { ApiError, AuthError, CliError } from "../util/errors.js";
+import {
+  ApiError,
+  AuthError,
+  CancelledError,
+  DiscoveryError,
+  isAbortError,
+} from "../util/errors.js";
 
 /** Human-readable reason from an unknown error. */
 function reasonOf(err: unknown): string {
-  if (err instanceof AuthError) return "no access with this token";
+  if (err instanceof AuthError)
+    return "token invalid or expired (run figma-exporter login)";
   if (err instanceof ApiError) {
+    if (err.status === 401)
+      return "token invalid or expired (run figma-exporter login)";
     if (err.status === 404) return "not found";
-    if (err.status === 403) return "no access with this token";
+    if (err.status === 403) return "forbidden (missing token scope)";
     return `API error ${err.status}`;
   }
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+/** Re-throw if the error represents user/programmatic cancellation. */
+function rethrowIfCancelled(err: unknown): void {
+  if (isAbortError(err) || err instanceof CancelledError) throw err;
 }
 
 /**
@@ -43,12 +61,23 @@ export async function discoverTree(
   api: FigmaApi,
   refs: { teamIds: string[]; fileKeys: string[] },
 ): Promise<DiscoveredTree> {
-  const warnings: string[] = [];
+  /** Warnings from actual API failures — drive the throw condition. */
+  const failureWarnings: string[] = [];
+  /** All warnings (failures + informational) — go into the returned tree. */
+  const allWarnings: string[] = [];
   const teams: DiscoveredTeam[] = [];
   const directFiles: DiscoveredFile[] = [];
 
   const totalRefs = refs.teamIds.length + refs.fileKeys.length;
-  let failedRefs = 0;
+
+  function pushFailure(msg: string): void {
+    failureWarnings.push(msg);
+    allWarnings.push(msg);
+  }
+
+  function pushInfo(msg: string): void {
+    allWarnings.push(msg);
+  }
 
   // -------------------------------------------------------------------------
   // Walk each team
@@ -62,8 +91,16 @@ export async function discoverTree(
       teamName = teamResp.name;
       projectList = teamResp.projects;
     } catch (err) {
-      warnings.push(`team ${teamId}: ${reasonOf(err)}`);
-      failedRefs += 1;
+      rethrowIfCancelled(err);
+      pushFailure(`team ${teamId}: ${reasonOf(err)}`);
+      continue;
+    }
+
+    if (projectList.length === 0) {
+      pushInfo(
+        `team ${teamId} (${teamName}): no projects visible to this token`,
+      );
+      teams.push({ id: teamId, name: teamName, projects: [] });
       continue;
     }
 
@@ -83,7 +120,8 @@ export async function discoverTree(
           project: { id: proj.id, name: proj.name },
         }));
       } catch (err) {
-        warnings.push(`project ${proj.id}: ${reasonOf(err)}`);
+        rethrowIfCancelled(err);
+        pushFailure(`project ${proj.id}: ${reasonOf(err)}`);
         continue;
       }
 
@@ -109,18 +147,32 @@ export async function discoverTree(
         project: null,
       });
     } catch (err) {
-      warnings.push(`file ${key}: ${reasonOf(err)}`);
-      failedRefs += 1;
+      rethrowIfCancelled(err);
+      pushFailure(`file ${key}: ${reasonOf(err)}`);
     }
   }
 
   // -------------------------------------------------------------------------
-  // All-refs-failed guard
+  // "Nothing reachable" guard
+  //
+  // If refs were given, at least one API call failed, and zero files were
+  // discovered → throw DiscoveryError so the caller knows no work can be done.
+  //
+  // Zero refs or zero failures or at least one file found → return the tree
+  // (even if it has informational warnings for empty teams).
   // -------------------------------------------------------------------------
-  if (totalRefs > 0 && failedRefs === totalRefs) {
-    const detail = warnings.join("; ");
-    throw new CliError(`All requested refs failed: ${detail}`, 2);
+  const totalDiscovered =
+    teams.reduce(
+      (n, t) => n + t.projects.reduce((m, p) => m + p.files.length, 0),
+      0,
+    ) + directFiles.length;
+
+  if (totalRefs > 0 && failureWarnings.length > 0 && totalDiscovered === 0) {
+    throw new DiscoveryError(
+      `all ${totalRefs} requested refs yielded no files (${failureWarnings.length} warnings)`,
+      allWarnings,
+    );
   }
 
-  return { teams, directFiles, warnings };
+  return { teams, directFiles, warnings: allWarnings };
 }

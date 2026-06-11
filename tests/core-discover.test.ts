@@ -15,7 +15,12 @@ import type { FigmaApi } from "../src/api/client.js";
 import { createApi } from "../src/api/client.js";
 import { createLimiter } from "../src/api/limiter.js";
 import { discoverTree } from "../src/core/discover.js";
-import { ApiError, CliError } from "../src/util/errors.js";
+import {
+  ApiError,
+  CancelledError,
+  CliError,
+  DiscoveryError,
+} from "../src/util/errors.js";
 import {
   FILE_KEYS,
   fileMetaFixture,
@@ -296,7 +301,7 @@ describe("all refs fail", () => {
     }
   });
 
-  it("CliError message includes the collected warning", async () => {
+  it("DiscoveryError carries warning for the failed team in warnings array", async () => {
     const BAD_TEAM = "55555555555";
 
     try {
@@ -306,7 +311,12 @@ describe("all refs fail", () => {
       });
       expect.fail("should have thrown");
     } catch (err) {
-      expect((err as CliError).message).toMatch(new RegExp(BAD_TEAM));
+      expect(err).toBeInstanceOf(DiscoveryError);
+      const de = err as DiscoveryError;
+      // Short summary message does NOT embed all warnings
+      expect(de.message).toMatch(/requested refs yielded no files/);
+      // But the warnings array carries the per-team detail
+      expect(de.warnings.some((w) => w.includes(BAD_TEAM))).toBe(true);
     }
   });
 
@@ -372,5 +382,211 @@ describe("mixed refs", () => {
     // direct file still resolved
     expect(tree.directFiles).toHaveLength(1);
     // no throw
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cancellation propagation
+// ---------------------------------------------------------------------------
+
+describe("cancellation propagation", () => {
+  it("re-throws AbortError from getTeamProjects instead of swallowing it as a warning", async () => {
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.reject(new DOMException("aborted", "AbortError")),
+    });
+
+    await expect(
+      discoverTree(api, { teamIds: ["12345678901"], fileKeys: [] }),
+    ).rejects.toThrow(DOMException);
+  });
+
+  it("AbortError from getTeamProjects is NOT treated as a warning", async () => {
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.reject(new DOMException("aborted", "AbortError")),
+    });
+
+    // It must reject (not resolve with warnings)
+    await expect(
+      discoverTree(api, { teamIds: ["12345678901"], fileKeys: [] }),
+    ).rejects.toBeDefined();
+  });
+
+  it("re-throws CancelledError from getFileMeta instead of swallowing it", async () => {
+    const api = stubApi({
+      getFileMeta: () => Promise.reject(new CancelledError()),
+    });
+
+    await expect(
+      discoverTree(api, { teamIds: [], fileKeys: ["ABCdef1234567890"] }),
+    ).rejects.toBeInstanceOf(CancelledError);
+  });
+
+  it("re-throws AbortError from getProjectFiles without adding a warning", async () => {
+    // Team loads fine; project fetch aborts
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.resolve({
+          name: "My Team",
+          projects: [{ id: "p1", name: "P1" }],
+        }),
+      getProjectFiles: () =>
+        Promise.reject(new DOMException("aborted", "AbortError")),
+    });
+
+    await expect(
+      discoverTree(api, { teamIds: ["12345678901"], fileKeys: [] }),
+    ).rejects.toThrow(DOMException);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DiscoveryError: nothing reachable
+// ---------------------------------------------------------------------------
+
+describe("DiscoveryError — nothing reachable", () => {
+  it("throws DiscoveryError when team ok but all projects fail (ApiError 404)", async () => {
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.resolve({
+          name: "Team A",
+          projects: [
+            { id: "proj-x", name: "X" },
+            { id: "proj-y", name: "Y" },
+          ],
+        }),
+      getProjectFiles: () => Promise.reject(new ApiError("not found", 404)),
+    });
+
+    await expect(
+      discoverTree(api, { teamIds: ["12345678901"], fileKeys: [] }),
+    ).rejects.toBeInstanceOf(DiscoveryError);
+  });
+
+  it("DiscoveryError.warnings contains the per-project failure details", async () => {
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.resolve({
+          name: "Team A",
+          projects: [{ id: "proj-z", name: "Z" }],
+        }),
+      getProjectFiles: () => Promise.reject(new ApiError("not found", 404)),
+    });
+
+    try {
+      await discoverTree(api, { teamIds: ["12345678901"], fileKeys: [] });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DiscoveryError);
+      const de = err as DiscoveryError;
+      expect(de.warnings.some((w) => w.includes("proj-z"))).toBe(true);
+    }
+  });
+
+  it("DiscoveryError message is a short summary, not a join of all warnings", async () => {
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.resolve({
+          name: "Team A",
+          projects: [
+            { id: "proj-1", name: "P1" },
+            { id: "proj-2", name: "P2" },
+          ],
+        }),
+      getProjectFiles: () => Promise.reject(new ApiError("forbidden", 403)),
+    });
+
+    try {
+      await discoverTree(api, { teamIds: ["12345678901"], fileKeys: [] });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DiscoveryError);
+      // Short summary — should not embed all warning text verbatim
+      const msg = (err as DiscoveryError).message;
+      expect(msg).toMatch(/requested refs yielded no files/);
+      // Must NOT be a joined wall of all warnings
+      expect(msg).not.toContain("proj-1");
+      expect(msg).not.toContain("proj-2");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Empty team: informational warning, no throw
+// ---------------------------------------------------------------------------
+
+describe("empty team (no projects)", () => {
+  it("resolves with an informational warning and empty tree when team has no projects", async () => {
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.resolve({ name: "Empty Team", projects: [] }),
+    });
+
+    const tree = await discoverTree(api, {
+      teamIds: ["12345678901"],
+      fileKeys: [],
+    });
+
+    // No throw — empty team is not a failure
+    expect(tree.teams).toHaveLength(1);
+    expect(tree.directFiles).toHaveLength(0);
+    // Informational warning present
+    expect(tree.warnings).toHaveLength(1);
+    expect(tree.warnings[0]).toMatch(/no projects visible/);
+  });
+
+  it("does NOT throw DiscoveryError for an empty team (informational warnings excluded from throw condition)", async () => {
+    const api = stubApi({
+      getTeamProjects: () =>
+        Promise.resolve({ name: "Empty Team", projects: [] }),
+    });
+
+    // Must resolve, not reject
+    await expect(
+      discoverTree(api, { teamIds: ["12345678901"], fileKeys: [] }),
+    ).resolves.toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 401 vs 403 phrasing
+// ---------------------------------------------------------------------------
+
+describe("reasonOf phrasing for auth errors", () => {
+  it("401 ApiError → mentions 'token invalid or expired'", async () => {
+    const api = stubApi({
+      getTeamProjects: () => Promise.reject(new ApiError("Unauthorized", 401)),
+    });
+
+    try {
+      await discoverTree(api, {
+        teamIds: ["12345678901"],
+        fileKeys: [],
+      });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DiscoveryError);
+      const de = err as DiscoveryError;
+      expect(de.warnings[0]).toMatch(/token invalid or expired/);
+    }
+  });
+
+  it("403 ApiError → mentions 'forbidden' scope phrasing", async () => {
+    const api = stubApi({
+      getTeamProjects: () => Promise.reject(new ApiError("Forbidden", 403)),
+    });
+
+    try {
+      await discoverTree(api, {
+        teamIds: ["12345678901"],
+        fileKeys: [],
+      });
+      expect.fail("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DiscoveryError);
+      const de = err as DiscoveryError;
+      expect(de.warnings[0]).toMatch(/forbidden/i);
+    }
   });
 });

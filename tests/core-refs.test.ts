@@ -45,6 +45,25 @@ describe("parseTeamRef", () => {
     expect(parseTeamRef(input)).toBeNull();
   });
 
+  // Adversarial URL negatives — must not match despite superficially figma-like structure
+  it.each([
+    [
+      "subdomain attack: figma.com.evil.com",
+      "https://figma.com.evil.com/files/team/123456789/x",
+    ],
+    [
+      "wrong host: evil.com with figma path",
+      "https://evil.com/files/team/123456789",
+    ],
+    [
+      "credentials attack: figma.com@evil.com (host is evil.com)",
+      "https://figma.com@evil.com/files/team/123456789",
+    ],
+    ["26-digit raw id (one digit too many)", "12345678901234567890123456"],
+  ])("adversarial team negative: %s → null", (_desc, input) => {
+    expect(parseTeamRef(input)).toBeNull();
+  });
+
   // Team URLs
   it.each([
     [
@@ -224,6 +243,41 @@ describe("parseFileRef", () => {
     ["empty string", ""],
   ])("file URL negative: %s → null", (_desc, input) => {
     expect(parseFileRef(input)).toBeNull();
+  });
+
+  // Adversarial URL negatives — must not match despite superficially figma-like structure
+  it.each([
+    [
+      "subdomain attack: figma.com.evil.com",
+      "https://figma.com.evil.com/design/AbCdEf1234567890abcd/x",
+    ],
+    [
+      "wrong host: evil.com with figma path",
+      "https://evil.com/design/AbCdEf1234567890abcd/x",
+    ],
+    [
+      "credentials attack: figma.com@evil.com (host is evil.com)",
+      "https://figma.com@evil.com/design/AbCdEf1234567890abcd/x",
+    ],
+    [
+      "non-standard port 8080 (regex anchors figma.com/ so port breaks match)",
+      "https://www.figma.com:8080/design/AbCdEf1234567890abcd/x",
+    ],
+    [
+      "percent-encoded slash in path segment — key too short after decode",
+      "https://www.figma.com/design/Name%2Fbranch%2FEvilKey123456789",
+    ],
+  ])("adversarial file negative: %s → null", (_desc, input) => {
+    expect(parseFileRef(input)).toBeNull();
+  });
+
+  // Safe behavior: query string cannot inject a fake branch key
+  it("query-string branch path is ignored — only the path-segment key is returned", () => {
+    // ?path=/branch/EvilKey1234567890ab in the query must NOT override the real file key
+    const result = parseFileRef(
+      "https://www.figma.com/design/AbCdEf1234567890abcd/x?path=/branch/EvilKey1234567890ab",
+    );
+    expect(result).toBe("AbCdEf1234567890abcd");
   });
 
   it("trims leading/trailing whitespace from raw key", () => {
