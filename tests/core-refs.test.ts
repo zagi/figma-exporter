@@ -137,6 +137,10 @@ describe("parseFileRef", () => {
       "1234567890123456",
     ],
     ["all-digits 5 chars (team id range)", "12345"],
+    [
+      "all-digits 26 chars (rejected — any length)",
+      "12345678901234567890123456",
+    ],
     ["contains hyphen", "ABCdef123-567890"],
     ["empty string", ""],
     ["spaces only", "   "],

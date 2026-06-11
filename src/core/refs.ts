@@ -79,8 +79,9 @@ export function parseFileRef(input: string): string | null {
   const s = input.trim();
   if (!s) return null;
 
-  // Raw key: alphanumeric, 15–128, must NOT be all-digits (that's a team id)
-  if (FILE_KEY_RE.test(s) && !TEAM_ID_RE.test(s)) return s;
+  // Raw key: alphanumeric, 15–128, must NOT be all-digits (that's a team id).
+  // Use unconditional all-digits check to reject any all-digit string, not just 5–25.
+  if (FILE_KEY_RE.test(s) && !/^\d+$/.test(s)) return s;
 
   // URL
   const m = FILE_URL_RE.exec(s);
