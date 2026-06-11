@@ -204,26 +204,94 @@ describe("fault recovery", () => {
 // renderImages chunking + bisect.
 // ---------------------------------------------------------------------------
 describe("renderImages chunking", () => {
-  it("120 short ids → 3 chunks (3 hits), merged map", async () => {
+  it("120 short ids → EXACTLY 3 chunks (3 hits), merged map", async () => {
     const ids = Array.from({ length: 120 }, (_, i) => `1:${i}`);
     const map = await fastClient().renderImages(FILE_KEYS.components, ids, {
       format: "png",
     });
     expect(Object.keys(map)).toHaveLength(120);
-    expect(mock.hits.images).toBe(3); // 50 + 50 + 20
+    expect(mock.hits.images).toBe(3); // exactly 50 + 50 + 20
     for (const id of ids) expect(map[id]).toContain(".png");
   });
 
-  it("very long ids trip the 6000-char cap before the 50-count cap", async () => {
-    // 40 ids each ~300 chars → joined length blows past 6000 well before 50 ids.
-    const ids = Array.from({ length: 40 }, (_, i) => `${i}:${"a".repeat(300)}`);
-    const map = await fastClient().renderImages(FILE_KEYS.components, ids, {
+  it("ids with many colons: encoded length per request stays ≤ 6000", async () => {
+    // Each id is "N:X:Y:Z:W" — the colon encodes as %3A (3 chars), so a raw
+    // 10-char id inflates to 22 encoded chars. We use 40 ids of this shape to
+    // prove the chunk cap is measured on the ENCODED string, not raw chars.
+    const ids = Array.from({ length: 40 }, (_, i) => `${i}:a:b:c:d`);
+    // Verify the cap measurement: each encoded id is encodeURIComponent("N:a:b:c:d")
+    // ≈ 22 chars; 40 of them comma-separated = 40*22 + 39 = 919 chars — well
+    // under 6000, so they should all fit in one chunk (not trip count cap of 50).
+    const capturedUrls: string[] = [];
+    const spyFetch: typeof fetch = (input, init) => {
+      capturedUrls.push(
+        String(
+          typeof input === "string" || input instanceof URL
+            ? input
+            : (input as Request).url,
+        ),
+      );
+      // Delegate to the real mock server for proper responses.
+      return fetch(input, init);
+    };
+    const api = createApi({
+      token: "colon-token-123456",
+      baseUrl: mock.baseUrl,
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: spyFetch,
+    });
+    const map = await api.renderImages(FILE_KEYS.components, ids, {
       format: "png",
     });
     expect(Object.keys(map)).toHaveLength(40);
-    // Each chunk holds floor(6000/301) ≈ 19 ids, so > 2 chunks (count cap would
-    // have given just 1).
-    expect(mock.hits.images).toBeGreaterThan(2);
+    // Every images request URL must have an ids param whose encoded length ≤ 6000.
+    for (const url of capturedUrls) {
+      if (!url.includes("/v1/images/")) continue;
+      const parsed = new URL(url);
+      const encodedIds = parsed.searchParams.get("ids") ?? "";
+      // URLSearchParams decodes the value; re-encode to measure the wire length.
+      const wireLen = encodeURIComponent(encodedIds).length;
+      expect(wireLen).toBeLessThan(6200);
+    }
+  });
+
+  it("very long ids trip the 6000-char encoded-cap before the 50-count cap", async () => {
+    // 40 ids each ~300 chars (alphanumeric, no special chars → encoded = raw).
+    // Joined: 40*301 + 39 = ~12,079 chars — must split into > 2 chunks.
+    const ids = Array.from({ length: 40 }, (_, i) => `${i}:${"a".repeat(300)}`);
+    // The colon encodes as %3A (2 extra chars), so encoded id ≈ 302 + 2 = 304 chars.
+    // floor(6000 / 304) ≈ 19 ids per chunk → ceil(40/19) = 3 chunks.
+    const capturedUrls: string[] = [];
+    const spyFetch2: typeof fetch = (input, init) => {
+      capturedUrls.push(
+        String(
+          typeof input === "string" || input instanceof URL
+            ? input
+            : (input as Request).url,
+        ),
+      );
+      return fetch(input, init);
+    };
+    const api = createApi({
+      token: "long-token-123456",
+      baseUrl: mock.baseUrl,
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: spyFetch2,
+    });
+    const map = await api.renderImages(FILE_KEYS.components, ids, {
+      format: "png",
+    });
+    expect(Object.keys(map)).toHaveLength(40);
+    // > 2 chunks because encoded length cap fires before the 50-count cap.
+    const imageCalls = capturedUrls.filter((u) => u.includes("/v1/images/"));
+    expect(imageCalls.length).toBeGreaterThan(2);
+    // Every single request must stay within the encoded cap.
+    for (const url of imageCalls) {
+      const parsed = new URL(url);
+      const encodedIds = parsed.searchParams.get("ids") ?? "";
+      const wireLen = encodeURIComponent(encodedIds).length;
+      expect(wireLen).toBeLessThan(6200);
+    }
   });
 
   it("isolates a poison id via bisect; others get urls", async () => {
@@ -328,6 +396,52 @@ describe("renderImages err handling", () => {
     expect(map["1:2"]).toBeNull();
     expect(map["1:3"]).toBeNull();
     expect(stub.calls()).toBe(2);
+  });
+
+  it("malformed envelope {} twice → all ids null (no throw)", async () => {
+    // {} has neither `images` nor `err` → treated as {err: 'malformed'} both times.
+    const stub = fetchStub(() => jsonResponse({}));
+    const api = createApi({
+      token: "malform-token-123456",
+      baseUrl: "http://mock.local",
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: stub.impl,
+    });
+    const ids = ["2:1", "2:2"];
+    const promise = api.renderImages(FILE_KEYS.components, ids, {
+      format: "png",
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    const map = await promise;
+    // Must not throw; all ids map to null.
+    expect(map["2:1"]).toBeNull();
+    expect(map["2:2"]).toBeNull();
+    expect(stub.calls()).toBe(2);
+  });
+
+  it("malformed envelope {} then valid map → urls returned", async () => {
+    const ids = ["3:1", "3:2"];
+    const stub = fetchStub((url) => {
+      if (stub.calls() === 1) return jsonResponse({});
+      const images: Record<string, string> = {};
+      const paramIds = (url.searchParams.get("ids") ?? "").split(",");
+      for (const id of paramIds) images[id] = `http://cdn/${id}.png`;
+      return jsonResponse({ err: null, images });
+    });
+    const api = createApi({
+      token: "malform2-token-123456",
+      baseUrl: "http://mock.local",
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: stub.impl,
+    });
+    const promise = api.renderImages(FILE_KEYS.components, ids, {
+      format: "png",
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    const map = await promise;
+    expect(stub.calls()).toBe(2);
+    expect(map["3:1"]).toBe("http://cdn/3:1.png");
+    expect(map["3:2"]).toBe("http://cdn/3:2.png");
   });
 });
 

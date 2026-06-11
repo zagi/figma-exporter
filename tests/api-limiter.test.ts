@@ -136,6 +136,49 @@ describe("createLimiter — on429", () => {
   });
 });
 
+describe("createLimiter — clock backwards", () => {
+  it("tokens accrue normally after a clock jump backwards then forwards", async () => {
+    // Test the clock-backwards guard: a backwards NTP step must not stall token
+    // accrual until the clock "catches up" to the old lastRefill position.
+    //
+    // Strategy: use rpm=600 (1 token/100ms) so we only need a short advance.
+    // 1. Drain the burst (5 tokens).
+    // 2. Queue a waiter — pump arms a timer.
+    // 3. Jump the system clock BACK 5 s — without the guard, lastRefill would
+    //    still be at T=0 and the elapsed from T=-5000 would be -5000 (skipped),
+    //    then the timer fires at its original delay so no new refill time elapses.
+    //    With the guard, lastRefill snaps to T=-5000, so the next refill sees
+    //    real forward progress from that new base.
+    // 4. Advance fake timers by 2000 ms: the pump timer re-fires, computes
+    //    elapsed = 2000ms from lastRefill=-5000 → 2000 * (600/60000) = 20 tokens.
+    //    The queued waiter should resolve immediately.
+    const base = 1_000_000; // arbitrary fixed point
+    vi.setSystemTime(base);
+    const limiter = createLimiter({ rpm: 600 }); // 10 tokens/s
+    // Drain burst.
+    for (let i = 0; i < 5; i++) void limiter.acquire();
+
+    // Queue one waiter — needs 1 new token.
+    const probe = track(limiter.acquire());
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe.done).toBe(false);
+
+    // Jump the system clock BACK by 5 s.
+    vi.setSystemTime(base - 5000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe.done).toBe(false);
+
+    // Advance forward 2 s from the new base. Without the guard, lastRefill is
+    // still at `base`, so elapsed = (base-5000+2000) - base = -3000 → skipped,
+    // and no tokens accrue for the full 5 s until time catches up.
+    // With the guard, lastRefill snaps to base-5000 and elapsed = 2000 ms →
+    // 20 tokens → the waiter resolves well within this window.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(probe.done).toBe(true);
+  });
+});
+
 describe("createLimiter — abort", () => {
   it("rejects promptly when the signal aborts while queued", async () => {
     const limiter = createLimiter({ rpm: 10 });

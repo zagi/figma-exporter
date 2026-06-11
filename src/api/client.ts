@@ -13,7 +13,6 @@ import type {
   GetFileMetaResponse,
   GetFileResponse,
   GetImageFillsResponse,
-  GetImagesResponse,
   GetMeResponse,
   GetProjectFilesResponse,
   GetTeamProjectsResponse,
@@ -155,14 +154,34 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
       if (expectJson) {
         const contentType = res.headers.get("content-type") ?? "";
         if (!contentType.includes("application/json")) {
-          // Read the (small) body for diagnostics; redact + truncate later.
-          let body = "";
+          // Read at most ~8 KB from the body for diagnostics (avoids buffering
+          // an unbounded HTML error page). Cancel the reader once we hit the
+          // cap so the underlying socket is released promptly.
+          let snippet = "";
           try {
-            body = await res.text();
+            const reader = res.body?.getReader();
+            if (reader) {
+              const MAX_BYTES = 8192;
+              const chunks: Uint8Array[] = [];
+              let total = 0;
+              let done = false;
+              while (!done && total < MAX_BYTES) {
+                const result = await reader.read();
+                if (result.done) {
+                  done = true;
+                } else {
+                  chunks.push(result.value);
+                  total += result.value.byteLength;
+                }
+              }
+              await reader.cancel();
+              const buf = Buffer.concat(chunks).subarray(0, MAX_BYTES);
+              snippet = new TextDecoder().decode(buf);
+            }
           } catch {
-            body = "";
+            snippet = "";
           }
-          throw new NonJsonResponseError(body.slice(0, BODY_SNIPPET_LEN));
+          throw new NonJsonResponseError(snippet.slice(0, BODY_SNIPPET_LEN));
         }
       }
       return res;
@@ -243,6 +262,7 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
         }
 
         // User/programmatic abort: propagate immediately.
+        // TODO(phase 10): when SIGINT wiring lands, check callerSignal?.aborted before classifying retryability — cancellation must not depend on the abort reason's name (review 2026-06-11, issue 2).
         if (isAbortError(err)) {
           throw err;
         }
@@ -300,27 +320,35 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
   }
 
   /**
-   * Split `ids` into chunks of at most MAX_IDS_PER_CHUNK ids whose joined length
-   * (comma-separated) does not exceed MAX_JOINED_IDS_CHARS.
+   * Split `ids` into chunks of at most MAX_IDS_PER_CHUNK ids whose
+   * percent-encoded joined length (comma-separated, as it will appear in the
+   * URL query string) does not exceed MAX_JOINED_IDS_CHARS.
+   *
+   * Raw id length is misleading: `:` encodes to `%3A` (3× the bytes), so a
+   * 6000-char raw string can inflate to ~8012 encoded chars, breaching the
+   * 8 KB URL limit. We measure encodeURIComponent(id).length (+1 per comma)
+   * to stay safely under that limit.
    */
   function chunkIds(ids: string[]): string[][] {
     const chunks: string[][] = [];
     let current: string[] = [];
-    let joinedLen = 0;
+    let joinedEncodedLen = 0;
 
     for (const id of ids) {
+      const encodedLen = encodeURIComponent(id).length;
       // +1 for the joining comma once `current` is non-empty.
-      const addedLen = current.length === 0 ? id.length : id.length + 1;
-      const wouldExceedChars = joinedLen + addedLen > MAX_JOINED_IDS_CHARS;
+      const addedLen = current.length === 0 ? encodedLen : encodedLen + 1;
+      const wouldExceedChars =
+        joinedEncodedLen + addedLen > MAX_JOINED_IDS_CHARS;
       const wouldExceedCount = current.length >= MAX_IDS_PER_CHUNK;
 
       if (current.length > 0 && (wouldExceedChars || wouldExceedCount)) {
         chunks.push(current);
         current = [];
-        joinedLen = 0;
+        joinedEncodedLen = 0;
       }
       current.push(id);
-      joinedLen += current.length === 1 ? id.length : id.length + 1;
+      joinedEncodedLen += current.length === 1 ? encodedLen : encodedLen + 1;
     }
     if (current.length > 0) chunks.push(current);
     return chunks;
@@ -356,7 +384,22 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
       throw err;
     }
 
-    const body = (await res.json()) as GetImagesResponse;
+    const parsed: unknown = await res.json();
+    // Guard the envelope: if the parsed body is not an object containing
+    // `images` or `err`, treat it as a transient error so it flows into the
+    // existing retry-once-then-null path rather than silently dropping assets.
+    // `ImagesEnvelope` widens `err` to string | null so the sentinel can carry a
+    // message without a cast; the `GetImagesResponse` spec type has err: null.
+    type ImagesEnvelope = {
+      err: string | null;
+      images: Record<string, string | null>;
+    };
+    const body: ImagesEnvelope =
+      parsed !== null &&
+      typeof parsed === "object" &&
+      ("images" in parsed || "err" in parsed)
+        ? (parsed as ImagesEnvelope)
+        : { err: "malformed images response", images: {} };
     if (body.err) {
       // Transient render error: retry once after a pause, then null-out the chunk.
       await sleep(ERR_CHUNK_RETRY_MS, callerSignal);
@@ -380,7 +423,13 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
         }
         throw err;
       }
-      const retryBody = (await retryRes.json()) as GetImagesResponse;
+      const retryParsed: unknown = await retryRes.json();
+      const retryBody: ImagesEnvelope =
+        retryParsed !== null &&
+        typeof retryParsed === "object" &&
+        ("images" in retryParsed || "err" in retryParsed)
+          ? (retryParsed as ImagesEnvelope)
+          : { err: "malformed images response", images: {} };
       if (retryBody.err) {
         const nulled: Record<string, string | null> = {};
         for (const id of ids) nulled[id] = null;

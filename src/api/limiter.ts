@@ -74,7 +74,13 @@ export function createLimiter(opts: LimiterOptions = {}): Limiter {
   /** Fold elapsed real time into the bucket (never above capacity). */
   function refill(now: number): void {
     const elapsed = now - lastRefill;
-    if (elapsed <= 0) return;
+    if (elapsed <= 0) {
+      // Clock went backwards (laptop sleep/NTP step). Advance lastRefill to the
+      // current time so that a subsequent refill measured from `now` doesn't
+      // stall token accrual until the clock catches up.
+      lastRefill = Math.min(lastRefill, now);
+      return;
+    }
     tokens = Math.min(BURST_CAPACITY, tokens + elapsed * refillRatePerMs());
     lastRefill = now;
   }
