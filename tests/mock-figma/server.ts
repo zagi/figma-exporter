@@ -7,8 +7,16 @@
  * WITH request timestamps (so tests can assert a retry happened ≥ Retry-After
  * later), and a `faults` handle for injecting failures.
  *
- * Every API route requires the `X-Figma-Token` header — a missing header yields
- * 401, which deliberately catches client bugs that forget to send it.
+ * Every API route requires the `X-Figma-Token` header — a missing/empty header
+ * yields 403 `{status:403, err:"Invalid token"}`, which deliberately catches
+ * client bugs that forget to send it. 403 (not 401) is what the real Figma API
+ * returns for a missing/invalid token on every endpoint this client calls: the
+ * `@figma/rest-api-spec` OpenAPI doc references only the 403
+ * (`ForbiddenErrorResponseWithErrMessage`) response for the GET /v1/me, file,
+ * image, project-files and team-projects endpoints — none of them declare a
+ * 401. (The 401 schema exists but is referenced only by the variables,
+ * dev-resources, activity-logs and payments endpoints, which this tool never
+ * touches.)
  */
 
 import type { Server } from "node:http";
@@ -18,6 +26,10 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import type {
+  GetImageFillsResponse,
+  GetImagesResponse,
+} from "@figma/rest-api-spec";
 import {
   fileFullFixture,
   fileMetaFixture,
@@ -241,9 +253,12 @@ export async function startMockFigma(
       return;
     }
 
-    // All API routes require the token header.
+    // All API routes require the token header. Figma returns 403 (not 401) for a
+    // missing/invalid token on every endpoint this client calls — see the file
+    // header for the spec citation. The body matches the documented
+    // `ErrorResponsePayloadWithErrMessage` shape ({status, err}).
     if (!req.headers["x-figma-token"]) {
-      sendJson(res, 401, { status: 401, err: "Missing X-Figma-Token" });
+      sendJson(res, 403, { status: 403, err: "Invalid token" });
       return;
     }
 
@@ -273,7 +288,8 @@ export async function startMockFigma(
       if (applyCommonFaults("teamProjects", req, res)) return;
       const fixture = teamProjectsFixtures[teamId];
       if (!fixture) {
-        sendJson(res, 404, { err: `unknown team ${teamId}` });
+        // Documented NotFoundErrorResponseWithErrMessage shape: {status, err}.
+        sendJson(res, 404, { status: 404, err: `unknown team ${teamId}` });
         return;
       }
       sendJson(res, 200, fixture);
@@ -291,7 +307,11 @@ export async function startMockFigma(
       if (applyCommonFaults("projectFiles", req, res)) return;
       const fixture = projectFilesFixtures[projectId];
       if (!fixture) {
-        sendJson(res, 404, { err: `unknown project ${projectId}` });
+        // Documented NotFoundErrorResponseWithErrMessage shape: {status, err}.
+        sendJson(res, 404, {
+          status: 404,
+          err: `unknown project ${projectId}`,
+        });
         return;
       }
       sendJson(res, 200, fixture);
@@ -324,11 +344,14 @@ export async function startMockFigma(
       for (const ref of IMAGE_FILL_REFS) {
         images[ref] = `${cdnBaseUrl}/cdn/raw/png/${ref}`;
       }
-      sendJson(res, 200, {
+      // `satisfies` locks this dynamic (CDN-URL) body to the spec shape so a
+      // schema bump is caught by tsc, exactly like the static fixtures.
+      const body = {
         error: false,
         status: 200,
         meta: { images },
-      });
+      } satisfies GetImageFillsResponse;
+      sendJson(res, 200, body);
       return;
     }
 
@@ -367,7 +390,10 @@ export async function startMockFigma(
         const safe = encodeURIComponent(id);
         images[id] = `${cdnBaseUrl}/cdn/${dir}/${safe}.${ext}`;
       }
-      sendJson(res, 200, { err: null, images });
+      // `satisfies` locks the success shape to the spec (err is always null on a
+      // 200 render; the in-body {err: "..."} error path is a separate fault).
+      const body = { err: null, images } satisfies GetImagesResponse;
+      sendJson(res, 200, body);
       return;
     }
 

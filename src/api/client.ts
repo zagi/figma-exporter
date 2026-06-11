@@ -83,6 +83,36 @@ class RequeueSignal {
   constructor(readonly retryAfterMs: number) {}
 }
 
+/**
+ * Map a request path to the Figma PAT scope that guards it, per the
+ * `@figma/rest-api-spec` OpenAPI `security` blocks (x-figma-scopes):
+ *   - GET /v1/me                        → current_user:read
+ *   - GET /v1/teams/:id/projects        → projects:read
+ *   - GET /v1/projects/:id/files        → projects:read
+ *   - GET /v1/files/:key/meta           → file_metadata:read
+ *   - GET /v1/files/:key                → file_content:read
+ *   - GET /v1/files/:key/images         → file_content:read
+ *   - GET /v1/images/:key               → file_content:read
+ *
+ * Used only to enrich a 403 message so the user knows which scope to enable.
+ * Matched on the leading path (the query string is irrelevant) and ordered so
+ * the more specific `/meta` and `/images` sub-paths win before the bare file
+ * route. Returns `null` for an unrecognized path (message stays generic).
+ */
+export function scopeForPath(path: string): string | null {
+  // Strip any query string before matching.
+  const p = path.split("?", 1)[0] ?? path;
+  if (p === "/v1/me") return "current_user:read";
+  if (/^\/v1\/teams\/[^/]+\/projects$/.test(p)) return "projects:read";
+  if (/^\/v1\/projects\/[^/]+\/files$/.test(p)) return "projects:read";
+  if (/^\/v1\/files\/[^/]+\/meta$/.test(p)) return "file_metadata:read";
+  // /v1/files/:key/images (image fills) and /v1/images/:key (render) and the
+  // bare /v1/files/:key (file JSON) all require file_content:read.
+  if (/^\/v1\/files\/[^/]+(\/images)?$/.test(p)) return "file_content:read";
+  if (/^\/v1\/images\/[^/]+$/.test(p)) return "file_content:read";
+  return null;
+}
+
 /** Parse a Retry-After header: integer seconds OR HTTP-date. Fallback 60s. */
 export function parseRetryAfterMs(
   value: string | null,
@@ -191,10 +221,12 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
       throw new AuthError(redactor.redact("Figma API rejected token (401)"));
     }
     if (status === 403) {
+      const scope = scopeForPath(path);
+      const scopeHint = scope
+        ? ` — this endpoint requires the "${scope}" scope; the token may be valid but missing that scope, or lack access to this resource`
+        : " — the token may be valid but lack the required scope (PAT scope) or access for this resource";
       throw new AuthError(
-        redactor.redact(
-          "Figma API returned 403 Forbidden — token may be valid but lack the required scope (PAT scope) for this resource",
-        ),
+        redactor.redact(`Figma API returned 403 Forbidden${scopeHint}`),
       );
     }
     if (status === 404) {

@@ -8,7 +8,11 @@ import {
   it,
   vi,
 } from "vitest";
-import { createApi, parseRetryAfterMs } from "../src/api/client.js";
+import {
+  createApi,
+  parseRetryAfterMs,
+  scopeForPath,
+} from "../src/api/client.js";
 import { createLimiter } from "../src/api/limiter.js";
 import { ApiError } from "../src/util/errors.js";
 import {
@@ -127,10 +131,15 @@ describe("happy paths", () => {
 // Auth.
 // ---------------------------------------------------------------------------
 describe("auth", () => {
-  it("missing token header → 401 AuthError", async () => {
+  it("missing token header → 403 (Figma's documented auth failure)", async () => {
     // Bypass the client (which always sends the header) to hit the mock's guard.
+    // Figma returns 403 {status:403, err:"Invalid token"} for a missing/invalid
+    // token on every endpoint this client calls — the spec references no 401 for
+    // them. See tests/mock-figma/server.ts header for the spec citation.
     const res = await fetch(`${mock.baseUrl}/v1/me`);
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { status: number; err: string };
+    expect(body).toEqual({ status: 403, err: "Invalid token" });
   });
 
   it("403 from the API → AuthError mentioning scope", async () => {
@@ -153,7 +162,9 @@ describe("auth", () => {
       (e: unknown) => e,
     );
     expect(err).toMatchObject({ name: "AuthError" });
-    expect((err as Error).message.toLowerCase()).toContain("scope");
+    // getMe is guarded by current_user:read — the message should name it so the
+    // user knows exactly which PAT scope to enable.
+    expect((err as Error).message).toContain("current_user:read");
   });
 });
 
@@ -478,6 +489,51 @@ describe("parseRetryAfterMs", () => {
 
   it("null → 60000 fallback", () => {
     expect(parseRetryAfterMs(null)).toBe(60_000);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// scopeForPath — every endpoint maps to its documented PAT scope so a 403
+// message can name the exact scope to enable. Values verified against the
+// @figma/rest-api-spec OpenAPI `security` blocks.
+// ---------------------------------------------------------------------------
+describe("scopeForPath", () => {
+  it("maps each endpoint to its documented PAT scope", () => {
+    expect(scopeForPath("/v1/me")).toBe("current_user:read");
+    expect(scopeForPath("/v1/teams/123456789/projects")).toBe("projects:read");
+    expect(scopeForPath("/v1/projects/proj-1/files")).toBe("projects:read");
+    expect(scopeForPath("/v1/files/ABCdef123456789/meta")).toBe(
+      "file_metadata:read",
+    );
+    expect(scopeForPath("/v1/files/ABCdef123456789")).toBe("file_content:read");
+    expect(scopeForPath("/v1/files/ABCdef123456789/images")).toBe(
+      "file_content:read",
+    );
+    expect(scopeForPath("/v1/images/ABCdef123456789")).toBe(
+      "file_content:read",
+    );
+  });
+
+  it("ignores the query string when matching (file JSON with ?depth=2)", () => {
+    expect(scopeForPath("/v1/files/ABCdef123456789?depth=2")).toBe(
+      "file_content:read",
+    );
+    expect(
+      scopeForPath("/v1/images/ABCdef123456789?ids=1%3A2&format=pdf"),
+    ).toBe("file_content:read");
+  });
+
+  it("handles percent-encoded path segments", () => {
+    // A key containing an encoded character still matches the [^/]+ segment.
+    expect(scopeForPath("/v1/files/a%2Fb-not-a-real-key/meta")).toBe(
+      "file_metadata:read",
+    );
+  });
+
+  it("returns null for an unrecognized path", () => {
+    expect(scopeForPath("/v1/teams/123/components")).toBeNull();
+    expect(scopeForPath("/v2/me")).toBeNull();
+    expect(scopeForPath("/")).toBeNull();
   });
 });
 
