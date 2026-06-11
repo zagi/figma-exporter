@@ -212,6 +212,46 @@ describe.skipIf(!UNZIP)("zipExport — allowlist", () => {
     }
   });
 
+  it("warns and skips a file whose manifest dir resolves OUTSIDE the output root", async () => {
+    // A corrupt/hostile manifest dir pointing above outRoot must never have its
+    // artifacts added — buildAllowlist's directory-level guard warns + skips it
+    // (defence in depth ahead of the per-entry assertSafeZipEntry guard).
+    await put("manifest.json", "{}");
+    // A real on-disk file just OUTSIDE outRoot that the evil dir points at; if the
+    // guard failed it could be pulled into the archive.
+    const outsideDir = path.join(outRoot, "..", "escape-target");
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(path.join(outsideDir, "meta.json"), "secret outside");
+
+    const doc = manifest({
+      evil: {
+        name: "Escapee",
+        // Absolute dir that resolves outside outRoot (path.relative → "..").
+        dir: outsideDir,
+        lastModified: { value: "v", source: "listing" },
+        artifacts: { meta: { at: "t" } },
+      },
+    });
+
+    const destZip = path.join(outRoot, "..", "escape.zip");
+    const warnings: string[] = [];
+    const result = await zipExport(outRoot, doc, destZip, (m) =>
+      warnings.push(m),
+    );
+    try {
+      const names = listZip(destZip);
+      // Only the run-level manifest.json is present; nothing from the evil dir.
+      expect(names).toEqual(["manifest.json"]);
+      expect(names).not.toContain("meta.json");
+      // A warning explained the out-of-tree skip.
+      expect(warnings.some((w) => w.includes("out-of-tree"))).toBe(true);
+      expect(result.entries).toBe(1);
+    } finally {
+      await rm(destZip, { force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
   it("includes pdf-parts/** when the pdf was kept unmerged (note, no path)", async () => {
     const dir = "T/P/Big-11111111";
     await put(`${dir}/pdf-parts/part-000.pdf`);

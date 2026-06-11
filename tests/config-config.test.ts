@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig, saveConfig } from "../src/config/config.js";
 
 let tmpDir: string;
@@ -100,6 +100,55 @@ describe("loadConfig", () => {
     const { redactor } = await import("../src/util/log.js");
     await loadConfig();
     expect(redactor.redact(`Bearer ${secret}`)).toBe("Bearer ***");
+  });
+
+  it("warns on stderr when config-file permissions are too open (group/other bits set)", async () => {
+    const dir = join(tmpDir, "figma-exporter");
+    await mkdir(dir, { recursive: true });
+    const filePath = join(dir, "config.json");
+    await writeFile(filePath, JSON.stringify({ version: 1 }), "utf8");
+    // Loosen permissions so the stat() check (mode & 0o077) fires.
+    await chmod(filePath, 0o644);
+
+    const writes: string[] = [];
+    const spy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation((chunk: string | Uint8Array): boolean => {
+        writes.push(String(chunk));
+        return true;
+      });
+    try {
+      const config = await loadConfig();
+      // The config still loads successfully — the warning never blocks.
+      expect(config.version).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    const out = writes.join("");
+    expect(out).toContain("permissions are too open");
+    expect(out).toContain("chmod 600");
+  });
+
+  it("does NOT warn when config-file permissions are 0600", async () => {
+    const dir = join(tmpDir, "figma-exporter");
+    await mkdir(dir, { recursive: true });
+    const filePath = join(dir, "config.json");
+    await writeFile(filePath, JSON.stringify({ version: 1 }), "utf8");
+    await chmod(filePath, 0o600);
+
+    const writes: string[] = [];
+    const spy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation((chunk: string | Uint8Array): boolean => {
+        writes.push(String(chunk));
+        return true;
+      });
+    try {
+      await loadConfig();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(writes.join("")).not.toContain("permissions are too open");
   });
 });
 
