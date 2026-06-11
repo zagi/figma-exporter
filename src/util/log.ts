@@ -42,10 +42,16 @@ export function createRedactor(secrets: Iterable<string>): Redactor {
 
     // Strip query strings from URLs — replace everything after ? up to the
     // next whitespace or closing delimiter so S3 signed URLs never leak.
-    // Terminators include: whitespace, quotes (" ' `), parens, angle brackets
-    // (< >), backtick, and comma so Markdown/HTML link contexts are covered.
+    // Terminators: whitespace, quotes (" ' `), parens, angle brackets (< >).
+    // Commas are intentionally NOT terminators: they appear legitimately both
+    // in URL paths (e.g. /v1/images/abc,def) and inside query strings (Figma:
+    // ?ids=1:2,3:4&...). Terminating at a comma either breaks the match
+    // entirely (comma in path → query leaks verbatim) or redacts only up to
+    // the comma (rest of query incl. signatures leaks). A redactor must bias
+    // toward OVER-matching: consuming a prose comma after a URL merely eats a
+    // little log text; under-matching leaks secrets.
     result = result.replace(
-      /(https?:\/\/[^\s"'`)<>,]+)\?[^\s"'`)<>,]+/g,
+      /(https?:\/\/[^\s"'`)<>]+)\?[^\s"'`)<>]+/g,
       "$1?[redacted]",
     );
 

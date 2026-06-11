@@ -117,6 +117,32 @@ describe("createRedactor", () => {
     const result = r.redact(text);
     expect(result).toBe("<https://e.com/p?[redacted]>");
   });
+
+  it("comma in URL path: query fully redacted, no SECRET substring survives", () => {
+    const r = createRedactor([]);
+    const url =
+      "https://api.example.com/v1/images/abc,def?X-Amz-Signature=SECRETSECRET";
+    const result = r.redact(url);
+    expect(result).toContain("?[redacted]");
+    expect(result).not.toContain("SECRET");
+  });
+
+  it("comma inside query: everything after ? redacted including part after comma", () => {
+    const r = createRedactor([]);
+    const url =
+      "https://cdn.example.com/file?ids=1:2,3:4&X-Amz-Signature=SECRETSECRET";
+    const result = r.redact(url);
+    expect(result).toContain("?[redacted]");
+    expect(result).not.toContain("3:4");
+    expect(result).not.toContain("SECRET");
+  });
+
+  it("angle-bracket context: query redacted and > delimiter preserved (pinning)", () => {
+    const r = createRedactor([]);
+    const text = "<https://e.com/p?x=1>";
+    const result = r.redact(text);
+    expect(result).toBe("<https://e.com/p?[redacted]>");
+  });
 });
 
 describe("redactor singleton", () => {

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { Command, CommanderError } from "commander";
 import { CliError } from "./util/errors.js";
 
@@ -62,5 +64,20 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 }
 
-// Entry point — only runs when this file is executed directly.
-process.exitCode = await runCli(process.argv.slice(2));
+// Entry-point guard — fires only when this file is the process entry point.
+// A plain `import.meta.url === pathToFileURL(process.argv[1]).href` check fails
+// through bin symlinks (pnpm global link); resolving both sides via realpathSync
+// handles that correctly.
+const isMain = (() => {
+  try {
+    const entry = process.argv[1];
+    if (!entry) return false;
+    return pathToFileURL(realpathSync(entry)).href === import.meta.url;
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  process.exitCode = await runCli(process.argv.slice(2));
+}
