@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import {
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
@@ -159,10 +160,16 @@ describe("atomicWriteFile", () => {
     expect(buf).toEqual(Buffer.from(data));
   });
 
-  it("leaves no .part-* residue on rename failure", async () => {
-    // Write to a path whose parent does not exist → rename will fail
-    const missing = join(tmpDir, "nonexistent-dir", "out.txt");
-    await expect(atomicWriteFile(missing, "data")).rejects.toThrow();
+  it("leaves no .part-* residue when rename fails (dest is a non-empty dir)", async () => {
+    // Create a non-empty directory at the target path so rename fails
+    // (can't rename a file over a non-empty directory on POSIX).
+    // The tmp file is written to tmpDir first (same directory), then rename
+    // to the directory path fails → cleanup should unlink the tmp.
+    const destAsDir = join(tmpDir, "blocker");
+    await mkdir(destAsDir);
+    // Put a file inside so the directory is non-empty (ensures ENOTDIR/EISDIR)
+    await writeFile(join(destAsDir, "sentinel"), "x");
+    await expect(atomicWriteFile(destAsDir, "data")).rejects.toThrow();
     // No .part-* files should remain in tmpDir
     const entries = await readdir(tmpDir);
     const parts = entries.filter((e) => PART_SUFFIX_PATTERN.test(e));

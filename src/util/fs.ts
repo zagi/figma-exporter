@@ -1,5 +1,5 @@
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** Matches the .part-<pid>-<rand> suffix used for atomic writes. */
 export const PART_SUFFIX_PATTERN: RegExp = /\.part-\d+-[a-z0-9]+$/;
@@ -114,7 +114,7 @@ export async function atomicWriteFile(
   const rand = Math.random().toString(36).slice(2, 8).padEnd(6, "0");
   const tmp = join(
     dirname(filePath),
-    `${filePath.split("/").pop()}.part-${process.pid}-${rand}`,
+    `${basename(filePath)}.part-${process.pid}-${rand}`,
   );
 
   try {
