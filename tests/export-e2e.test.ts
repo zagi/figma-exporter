@@ -154,10 +154,26 @@ describe("export e2e (non-interactive --yes)", () => {
         ) as { files: Record<string, unknown> };
         expect(Object.keys(manifest.files).length).toBe(3);
 
+        // Clear recorded calls so we can isolate the second run's output.
+        logSpy.mockClear();
+
         // Rerun: everything is fresh → still exit 0, errors.log still absent.
         const code2 = await runCli(exportArgs());
         expect(code2).toBe(0);
         expect(await pathExists(join(outDir, "errors.log"))).toBe(false);
+
+        // The resume notice must fire: "N of N unchanged — skipping (use --force)"
+        // where N equals the plan length (3 files, all fresh).
+        const loggedLines = logSpy.mock.calls.map((args) => String(args[0]));
+        const noticeLine = loggedLines.find((l) =>
+          /\d+ of \d+ unchanged/.test(l),
+        );
+        expect(noticeLine).toBeDefined();
+        // All 3 files should be reported as unchanged.
+        const match = noticeLine?.match(/^(\d+) of (\d+) unchanged/);
+        expect(match).not.toBeNull();
+        expect(Number(match?.[1])).toBe(3); // n unchanged
+        expect(Number(match?.[2])).toBe(3); // N total
       } finally {
         logSpy.mockRestore();
       }

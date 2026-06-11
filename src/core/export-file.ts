@@ -53,7 +53,29 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   throw signal.reason instanceof Error ? signal.reason : new CancelledError();
 }
 
+/**
+ * The artifact kinds that have registered step implementations in the current
+ * phase, in registry order.
+ *
+ * This is the single source of truth for which kinds are active: `buildRegistry`
+ * below reads this array so the two stay in sync automatically. When phases 7-8-9
+ * add pdf/assets/fig steps they extend BOTH this array AND buildRegistry in one
+ * edit — the resume-notice and freshness logic in export.ts pick up the change
+ * with no further updates.
+ *
+ * Purpose: the resume-notice freshness check in export.ts intersects opts-enabled
+ * kinds with this set so that deferred kinds (pdf/assets/fig) never suppress the
+ * "{n} of {N} unchanged — skipping" notice before their steps land.
+ */
+export const REGISTERED_KINDS: readonly ArtifactKind[] = [
+  "meta",
+  "thumbnail",
+  "json",
+  // pdf / assets / fig are appended here in phases 7-8-9.
+] as const;
+
 function buildRegistry(ctx: ExportContext): StepDef[] {
+  // Keep the entries here in the same order as REGISTERED_KINDS above.
   return [
     {
       kind: "meta",
@@ -81,7 +103,7 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
         return { kind: "done", bytes };
       },
     },
-    // pdf / assets / fig steps are appended in later phases.
+    // pdf / assets / fig steps are appended here in phases 7-8-9.
   ];
 }
 

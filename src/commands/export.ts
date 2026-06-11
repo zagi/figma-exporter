@@ -20,6 +20,7 @@ import type { Config } from "../config/config.js";
 import { loadConfig } from "../config/config.js";
 import { resolveToken } from "../config/token.js";
 import { discoverTree } from "../core/discover.js";
+import { REGISTERED_KINDS } from "../core/export-file.js";
 import { openManifest } from "../core/manifest.js";
 import { runExport } from "../core/pipeline.js";
 import { buildPlan } from "../core/plan.js";
@@ -220,15 +221,28 @@ async function countUnchanged(
   return unchanged;
 }
 
-/** The artifact kinds enabled by the resolved options, in canonical order. */
+/**
+ * The artifact kinds that are both enabled by opts AND have a registered step
+ * implementation, in canonical order.
+ *
+ * Intersecting with REGISTERED_KINDS ensures the resume-notice freshness check
+ * only considers kinds whose steps actually run in the current phase. Without
+ * this intersection, opts-enabled kinds like `pdf`/`assets` (whose steps are
+ * deferred to phases 7-8) would always appear non-fresh, suppressing the
+ * "{n} of {N} unchanged — skipping" notice entirely.
+ *
+ * When phases 7-8-9 extend the step registry, REGISTERED_KINDS automatically
+ * expands — no changes needed here.
+ */
 function enabledKinds(opts: ResolvedOptions): ArtifactKind[] {
+  const registeredSet = new Set<ArtifactKind>(REGISTERED_KINDS);
   const kinds: ArtifactKind[] = [];
-  if (opts.meta) kinds.push("meta");
-  if (opts.thumbnail) kinds.push("thumbnail");
-  if (opts.json) kinds.push("json");
-  if (opts.pdf) kinds.push("pdf");
-  if (opts.assets) kinds.push("assets");
-  if (opts.fig) kinds.push("fig");
+  if (opts.meta && registeredSet.has("meta")) kinds.push("meta");
+  if (opts.thumbnail && registeredSet.has("thumbnail")) kinds.push("thumbnail");
+  if (opts.json && registeredSet.has("json")) kinds.push("json");
+  if (opts.pdf && registeredSet.has("pdf")) kinds.push("pdf");
+  if (opts.assets && registeredSet.has("assets")) kinds.push("assets");
+  if (opts.fig && registeredSet.has("fig")) kinds.push("fig");
   return kinds;
 }
 
