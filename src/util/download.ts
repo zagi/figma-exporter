@@ -96,9 +96,21 @@ export async function downloadToFile(
   }
 
   const contentLengthHeader = response.headers.get("content-length");
+  const lengthHeaderValid =
+    contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim());
+  // undici (Node's built-in fetch) transparently decompresses gzip/br/deflate
+  // bodies but leaves Content-Length reflecting the COMPRESSED size. Comparing
+  // decompressed bytes to the compressed Content-Length always mismatches and
+  // would falsely classify every gzipped response as truncated. We therefore
+  // only honour Content-Length when the response carries no content-encoding (or
+  // an explicit "identity"), i.e. when the bytes-on-wire equal the bytes written.
+  const enc = response.headers.get("content-encoding");
+  const parsed = lengthHeaderValid
+    ? Number(contentLengthHeader?.trim())
+    : undefined;
   const expectedBytes =
-    contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())
-      ? Number(contentLengthHeader.trim())
+    lengthHeaderValid && (enc === null || enc.toLowerCase() === "identity")
+      ? parsed
       : undefined;
 
   const body = response.body;

@@ -59,6 +59,20 @@ describe("downloadToFile — happy path (URL)", () => {
     await noPartFiles();
   });
 
+  it("gzip-encoded response: no truncation error, file equals decompressed payload", async () => {
+    // The /cdn/gzip/ route sends Content-Encoding: gzip + Content-Length equal
+    // to the COMPRESSED size. undici transparently decompresses, so the bytes
+    // written to disk are the decompressed PNG bytes — not the wire bytes. The
+    // download must NOT throw a Content-Length mismatch in this case.
+    const dest = path.join(dir, "gzip.png");
+    const url = `${mock.cdnBaseUrl}/cdn/gzip/test.png`;
+    const { bytes } = await downloadToFile(url, dest);
+    expect(bytes).toBe(PNG_1X1_BYTES.byteLength);
+    const buf = await readFile(dest);
+    expect(buf.equals(PNG_1X1_BYTES)).toBe(true);
+    await noPartFiles();
+  });
+
   it("non-2xx URL → retryable ApiError(status), tmp gone", async () => {
     const dest = path.join(dir, "x.png");
     mock.faults.cdnFailOnce("boom", 404);

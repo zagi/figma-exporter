@@ -267,6 +267,92 @@ describe("openManifest — corrupt manifest", () => {
   });
 });
 
+describe("concurrent markDone — lost-update guard", () => {
+  it("fires 20 interleaved markDone pairs; all 40 artifact entries survive on disk", async () => {
+    const m = await openManifest(outRoot);
+
+    // Create 40 distinct planned files (20 pairs of two different keys each).
+    const files: PlannedFile[] = [];
+    for (let i = 0; i < 40; i++) {
+      const key = `CONCKEY${String(i).padStart(16, "0")}`;
+      const f = planned(key, `ConcFile${i}`);
+      files.push(f);
+      await mkdir(f.dir, { recursive: true });
+    }
+
+    // beginFile all of them sequentially first (establishes entries).
+    for (const f of files) {
+      await m.beginFile(f);
+    }
+
+    // Fire all 40 markDone calls concurrently with no awaits between them.
+    await Promise.all(
+      files.map((f) => m.markDone(f.key, "meta", { bytes: 1 })),
+    );
+
+    // Reload from disk and verify every artifact entry is present.
+    const doc = await readManifest();
+    for (const f of files) {
+      expect(
+        doc.files[f.key]?.artifacts.meta,
+        `artifact missing for key ${f.key}`,
+      ).toBeDefined();
+    }
+  });
+});
+
+describe("beginFile — traversal-guard regression", () => {
+  it("rejects a manifest dir pointing outside outRoot; nothing is created outside tmp", async () => {
+    // Hand-write a manifest.json with a dir that traverses above outRoot.
+    const evilRelDir = "../../evil";
+    const evilKey = "EVILKEY1234567890";
+    const corruptDoc: ManifestDoc = {
+      manifestVersion: 1,
+      updatedAt: new Date().toISOString(),
+      files: {
+        [evilKey]: {
+          name: "Evil File",
+          dir: evilRelDir, // relative, intentionally outside outRoot
+          lastModified: { value: "2026-01-01T00:00:00Z", source: "listing" },
+          artifacts: {},
+        },
+      },
+    };
+    await writeFile(
+      path.join(outRoot, "manifest.json"),
+      JSON.stringify(corruptDoc),
+    );
+
+    // openManifest will quarantine (wrong manifestVersion shape won't stop it,
+    // but the dir is a relative string — asManifestDoc accepts it, so we rely on
+    // beginFile's isUnder guard). Reload the manifest instance.
+    const m = await openManifest(outRoot);
+
+    // Provide a legitimate new PlannedFile pointing INSIDE outRoot for the same key.
+    const legitRelDir = `Dir/Evil-${evilKey.slice(0, 8)}`;
+    const legitDir = path.join(outRoot, legitRelDir);
+    const legitFile: PlannedFile = {
+      key: evilKey,
+      name: "Evil File",
+      thumbnailUrl: null,
+      lastModified: "2026-01-01T00:00:00Z",
+      lastModifiedSource: "listing",
+      team: null,
+      project: null,
+      relDir: legitRelDir,
+      dir: legitDir,
+    };
+    await mkdir(legitDir, { recursive: true });
+
+    // beginFile must not attempt a rename to the evil path; no throw expected.
+    await expect(m.beginFile(legitFile)).resolves.not.toThrow();
+
+    // Verify nothing was created outside outRoot.
+    const resolvedEvil = path.resolve(outRoot, evilRelDir);
+    await expect(stat(resolvedEvil)).rejects.toThrow();
+  });
+});
+
 describe("sweepPartFiles", () => {
   it("removes only .part-* files, recursively, and returns the count", async () => {
     const sub = path.join(outRoot, "a", "b");

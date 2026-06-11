@@ -16,6 +16,9 @@ import type { ExportContext, PlannedFile } from "../types.js";
 import { downloadToFile } from "../util/download.js";
 import { CancelledError, isAbortError } from "../util/errors.js";
 
+// Retry-layering bound: these outer retries (≤3) cover BODY-phase failures;
+// the api-client's own inner retries (≤4) cover header-phase failures. The
+// worst-case product is 3 × 4 = 12 total fetches, which is finite and bounded.
 const MAX_ATTEMPTS = 3;
 
 export async function runDocumentStep(

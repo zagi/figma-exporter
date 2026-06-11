@@ -26,6 +26,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { gzipSync } from "node:zlib";
 import type {
   GetImageFillsResponse,
   GetImagesResponse,
@@ -351,6 +352,20 @@ export async function startMockFigma(
       if (applyCdnFaults(pathname, req, res, PNG_1X1_BYTES)) return;
       res.writeHead(200, { "content-type": "image/png" });
       res.end(PNG_1X1_BYTES);
+      return;
+    }
+    if (pathname.startsWith("/cdn/gzip/")) {
+      // Serves a gzip-compressed copy of PNG_1X1_BYTES with Content-Encoding:
+      // gzip and Content-Length set to the COMPRESSED size (as a real CDN would).
+      // This exercises the undici transparent-decompression path: the client sees
+      // the decompressed payload, but content-length only reflects the wire size.
+      const compressed = gzipSync(PNG_1X1_BYTES);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "content-encoding": "gzip",
+        "content-length": String(compressed.byteLength),
+      });
+      res.end(compressed);
       return;
     }
     if (pathname.startsWith("/cdn/png/")) {
