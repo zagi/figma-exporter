@@ -174,7 +174,7 @@ describe("exportFile — disk full is fatal (F20)", () => {
     await expect(exportFile(ctx, file())).rejects.toMatchObject({
       name: "CliError",
       exitCode: 2,
-      message: expect.stringContaining("disk full"),
+      message: expect.stringContaining("out of disk space"),
     });
   });
 

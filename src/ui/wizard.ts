@@ -88,6 +88,28 @@ function assertNotCancelled<T>(
 async function resolveTokenInteractive(deps: WizardDeps): Promise<string> {
   const { clack } = deps;
 
+  // Show the "how to create a token" guidance ONLY when we're about to prompt —
+  // i.e. no token is already available from the env or saved config. Mirrors the
+  // dedicated `login` command's note so a first-time wizard user isn't left
+  // guessing where the token comes from or which scopes it needs.
+  const envToken = process.env.FIGMA_TOKEN;
+  const willPrompt =
+    !(envToken && envToken.length > 0) &&
+    !((await loadConfig()).token ?? "").length;
+  if (willPrompt) {
+    clack.note(
+      [
+        "Create a personal access token at:",
+        "  figma.com → Settings → Security → Personal access tokens",
+        "",
+        "Required scopes (read-only):",
+        "  • File content      • File metadata",
+        "  • Projects          • Current user",
+      ].join("\n"),
+      "Figma token",
+    );
+  }
+
   const resolved = await resolveToken({
     interactive: true,
     promptToken: () =>
@@ -248,7 +270,8 @@ async function discoverWithProgress(
     );
   }
   if (fileRefs.length > 0 && tree.directFiles.length > 0) {
-    clack.log.success(`Direct files: ${tree.directFiles.length}`);
+    // Capitalised "Direct Files" to match the group label in the scope picker.
+    clack.log.success(`Direct Files: ${tree.directFiles.length}`);
   }
   for (const w of tree.warnings) {
     clack.log.warn(w);

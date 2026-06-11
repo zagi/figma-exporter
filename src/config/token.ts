@@ -87,7 +87,9 @@ export async function validateToken(token: string): Promise<FigmaUserInfo> {
   }
 
   if (response.status === 401 || response.status === 403) {
-    throw new AuthError("invalid or expired token");
+    throw new AuthError(
+      "invalid or expired token — create a new one and run `figma-exporter login` (or set FIGMA_TOKEN)",
+    );
   }
 
   if (!response.ok) {

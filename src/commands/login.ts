@@ -94,7 +94,7 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
 
   if (!deps.isInteractive) {
     throw new AuthError(
-      "login requires an interactive terminal; set FIGMA_TOKEN or pipe a token via stdin is not supported — run figma-exporter login in a TTY",
+      "login needs an interactive terminal. Either set FIGMA_TOKEN in the environment, or run `figma-exporter login` in a real terminal (piping a token via stdin is not supported).",
     );
   }
 
@@ -193,7 +193,7 @@ export function registerLoginCommand(program: Command): void {
           return;
         }
         throw new AuthError(
-          "login requires an interactive terminal; set FIGMA_TOKEN or pipe a token via stdin is not supported — run figma-exporter login in a TTY",
+          "login needs an interactive terminal. Either set FIGMA_TOKEN in the environment, or run `figma-exporter login` in a real terminal (piping a token via stdin is not supported).",
         );
       }
 

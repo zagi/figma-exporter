@@ -91,7 +91,10 @@ function isCancellation(err: unknown): boolean {
 function rethrowIfFatal(err: unknown): void {
   if (isCancellation(err)) throw err;
   if (isDiskFullError(err)) {
-    throw new CliError("disk full — aborting run", 2);
+    throw new CliError(
+      "out of disk space — aborting run. Free up space (or pass a different --out on a larger volume) and re-run; the manifest lets it resume where it stopped.",
+      2,
+    );
   }
 }
 

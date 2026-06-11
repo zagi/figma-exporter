@@ -225,7 +225,11 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
     }
 
     if (status === 401) {
-      throw new AuthError(redactor.redact("Figma API rejected token (401)"));
+      throw new AuthError(
+        redactor.redact(
+          "Figma API rejected token (401) — it may have expired; run `figma-exporter login` to set a fresh one",
+        ),
+      );
     }
     if (status === 403) {
       const scope = scopeForPath(path);
@@ -273,7 +277,7 @@ export function createApi(opts: CreateApiOptions): FigmaApi {
           requeues += 1;
           if (requeues > MAX_429_REQUEUES) {
             throw apiError(
-              `Figma API returned 429 Too Many Requests (gave up after ${MAX_429_REQUEUES} retries)`,
+              `Figma API returned 429 Too Many Requests (gave up after ${MAX_429_REQUEUES} retries) — lower --rpm and re-run`,
               429,
               err.retryAfterMs,
             );

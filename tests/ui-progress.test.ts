@@ -14,6 +14,7 @@ import {
   formatSummaryTable,
   PlainReporter,
   PrettyReporter,
+  truncateMiddle,
 } from "../src/ui/progress.js";
 
 const MIXED: FileResult[] = [
@@ -64,6 +65,7 @@ describe("formatSummaryTable", () => {
       "Design Systems/Core/Tokens-def67890      ◌     ↷          ◌     ◌  ",
       "Direct Files/Landing-aaa11111            ✔     ✘          ✔     ✘  ",
       "",
+      "✔ done · ◌ fresh · ↷ skipped · ✘ failed",
       "6 exported, 3 up-to-date, 1 skipped, 2 failed · 2.4s",
       "see errors.log for failure details",
     ].join("\n");
@@ -114,6 +116,70 @@ describe("formatSummaryTable", () => {
   it("falls back to summed per-file durations when wallMs is absent", () => {
     const table = formatSummaryTable(MIXED);
     expect(table).toContain("· 2.4s");
+  });
+
+  it("includes the glyph legend line above the totals", () => {
+    const table = formatSummaryTable(MIXED);
+    const lines = table.split("\n");
+    const legendIdx = lines.indexOf("✔ done · ◌ fresh · ↷ skipped · ✘ failed");
+    expect(legendIdx).toBeGreaterThan(0);
+    // Totals line immediately follows the legend.
+    expect(lines[legendIdx + 1]).toContain("exported,");
+  });
+
+  it("middle-ellipsises long file labels and keeps the column bounded", () => {
+    const longDir =
+      "Acme Design Org / Product Platform Library / " +
+      "Mobile-Navigation-Redesign-2026-Final-v3-f1a2b3c4d5e6f7";
+    const results: FileResult[] = [
+      {
+        key: "k",
+        name: "x",
+        relDir: longDir,
+        durationMs: 100,
+        artifacts: { meta: "done" },
+        errors: [],
+      },
+    ];
+    const table = formatSummaryTable(results);
+    const dataRow = table.split("\n")[1] ?? "";
+    const label = dataRow.split("  ")[0] ?? "";
+    // The label is ellipsised and capped at 60 chars; the full name does not appear.
+    expect(label).toContain("…");
+    expect(label.length).toBeLessThanOrEqual(60);
+    expect(table).not.toContain(longDir);
+    // Both ends survive (team prefix + the -<hash> suffix).
+    expect(label.startsWith("Acme Design Org")).toBe(true);
+    expect(label).toContain("f1a2b3c4d5e6f7");
+  });
+});
+
+describe("truncateMiddle", () => {
+  it("returns the input unchanged when within the cap", () => {
+    expect(truncateMiddle("short", 60)).toBe("short");
+    expect(truncateMiddle("exactly-ten", 11)).toBe("exactly-ten");
+  });
+
+  it("ellipsises the middle and never exceeds the cap", () => {
+    const s = "abcdefghijklmnopqrstuvwxyz";
+    const out = truncateMiddle(s, 11);
+    expect(out.length).toBe(11);
+    expect(out).toContain("…");
+    expect(out.startsWith("abcde")).toBe(true);
+    expect(out.endsWith("vwxyz")).toBe(true);
+  });
+
+  it("keeps both ends identifiable for a team/project/key label", () => {
+    const s = "TeamName / ProjectName / File-Name-deadbeefcafef00d";
+    const out = truncateMiddle(s, 30);
+    expect(out.length).toBeLessThanOrEqual(30);
+    expect(out.startsWith("TeamName")).toBe(true);
+    expect(out.endsWith("deadbeefcafef00d".slice(-3))).toBe(true);
+  });
+
+  it("degrades to a head slice for absurdly small caps", () => {
+    expect(truncateMiddle("abcdef", 1)).toBe("a");
+    expect(truncateMiddle("abcdef", 3)).toBe("ab…");
   });
 });
 

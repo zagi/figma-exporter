@@ -38,6 +38,39 @@ const ABSENT_GLYPH = "·";
 
 const ERROR_LOG_NAME = "errors.log";
 
+/**
+ * Max width of the leading "file" column in the summary table. relDirs combine
+ * team / project / sanitized-name-key and routinely run past 60 chars; capping
+ * the column keeps the glyph grid aligned and on-screen even with 50+ long-named
+ * files. Anything longer is middle-ellipsised (see {@link truncateMiddle}).
+ */
+const FILE_COL_MAX = 60;
+
+/** One-line key to the state glyphs, printed under the summary totals. */
+const GLYPH_LEGEND = "✔ done · ◌ fresh · ↷ skipped · ✘ failed";
+
+/**
+ * Shorten `s` to at most `max` characters by replacing the middle with "…".
+ * Middle (not tail) ellipsis because a file's DISTINGUISHING bits live at both
+ * ends — the team/project prefix AND the `-<key>` suffix — so keeping both is
+ * far more identifiable than a head-only truncation. PURE.
+ *
+ * Guarantees `result.length <= max` for any `max >= 1`. Degenerate small caps
+ * (`max < 3`) fall back to a plain head slice since there's no room for both
+ * sides plus the ellipsis.
+ */
+export function truncateMiddle(s: string, max: number = FILE_COL_MAX): string {
+  if (s.length <= max) return s;
+  if (max <= 1) return s.slice(0, max);
+  if (max < 5) return `${s.slice(0, max - 1)}…`;
+  // Reserve 1 char for "…"; split the remainder, biasing the tail (the -<key>
+  // suffix) by giving the head the floor when the budget is odd.
+  const budget = max - 1;
+  const head = Math.floor(budget / 2);
+  const tail = budget - head;
+  return `${s.slice(0, head)}…${s.slice(s.length - tail)}`;
+}
+
 /** Render a duration in ms as a compact "1.2s" / "0.3s" / "2m 05s". */
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
@@ -161,12 +194,13 @@ export function formatSummaryTable(
   const kinds = presentKinds(results);
   const headerCells = ["file", ...kinds];
 
-  // Column widths: file column fits the widest relDir/"file"; each kind column
-  // fits its header (kind names are wider than a 1-char glyph).
-  const fileWidth = Math.max(
-    "file".length,
-    ...results.map((r) => r.relDir.length),
-  );
+  // Middle-ellipsise each relDir up front so both the width calc AND the rendered
+  // rows use the bounded label (long names can't blow the column out).
+  const labels = results.map((r) => truncateMiddle(r.relDir));
+
+  // Column widths: file column fits the widest (bounded) label/"file"; each kind
+  // column fits its header (kind names are wider than a 1-char glyph).
+  const fileWidth = Math.max("file".length, ...labels.map((l) => l.length));
   const kindWidths = kinds.map((k) => k.length);
 
   const lines: string[] = [];
@@ -177,15 +211,15 @@ export function formatSummaryTable(
   ].join("  ");
   lines.push(header);
 
-  for (const r of results) {
-    const cells = [pad(r.relDir, fileWidth)];
+  results.forEach((r, ri) => {
+    const cells = [pad(labels[ri] ?? r.relDir, fileWidth)];
     kinds.forEach((kind, i) => {
       const state = r.artifacts[kind];
       const glyph = state ? STATE_GLYPH[state] : ABSENT_GLYPH;
       cells.push(pad(glyph, kindWidths[i] ?? glyph.length));
     });
     lines.push(cells.join("  "));
-  }
+  });
 
   const tally = tallyStates(results);
   // Prefer the measured wall-clock; fall back to the summed per-file durations.
@@ -194,6 +228,7 @@ export function formatSummaryTable(
       ? opts.wallMs
       : results.reduce((sum, r) => sum + r.durationMs, 0);
   lines.push("");
+  lines.push(GLYPH_LEGEND);
   lines.push(
     `${tally.done} exported, ${tally.fresh} up-to-date, ${tally.skipped} skipped, ${tally.failed} failed · ${formatDuration(duration)}`,
   );
@@ -215,13 +250,17 @@ export class PlainReporter implements Reporter {
   }
 
   step(
-    _f: PlannedFile,
+    f: PlannedFile,
     step: ArtifactKind,
     state: ArtifactState | "running",
     detail?: string,
   ): void {
+    // Include the file's relDir on EVERY step line: under concurrency > 1 the
+    // lines of different files interleave in a piped log, so a bare "pdf: done"
+    // would be ambiguous. With the relDir prefix each line stands alone and is
+    // greppable (e.g. `grep ' · pdf: failed'`).
     const suffix = detail ? ` (${detail})` : "";
-    console.log(`    ${step}: ${state}${suffix}`);
+    console.log(`    ${f.relDir} · ${step}: ${state}${suffix}`);
   }
 
   warn(msg: string): void {

@@ -57,9 +57,16 @@ describe("runCli exit codes", () => {
     let tmpDir: string | undefined;
     let savedXdg: string | undefined;
     let savedToken: string | undefined;
+    const stderr: string[] = [];
     const writeStdout = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(noop);
+    const writeStderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation((chunk: string | Uint8Array) => {
+        stderr.push(chunk.toString());
+        return true;
+      });
     const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       tmpDir = await mkdtemp(join(tmpdir(), "fe-cli-noargs-"));
@@ -70,8 +77,14 @@ describe("runCli exit codes", () => {
 
       const code = await runCli([]);
       expect(code).toBe(3);
+      // The actionable AuthError message must reach stderr (not be swallowed):
+      // a silent exit-3 leaves the user with no idea what to do next.
+      const out = stderr.join("");
+      expect(out).toContain("error:");
+      expect(out).toMatch(/FIGMA_TOKEN|login/);
     } finally {
       writeStdout.mockRestore();
+      writeStderr.mockRestore();
       consoleLog.mockRestore();
       if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = savedXdg;
