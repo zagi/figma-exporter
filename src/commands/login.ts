@@ -1,8 +1,9 @@
 import type { Command } from "commander";
 import { loadConfig, saveConfig } from "../config/config.js";
-import { configFilePath } from "../config/paths.js";
+import { configFilePath, sessionFilePath } from "../config/paths.js";
 import type { FigmaUserInfo } from "../config/token.js";
 import { validateToken } from "../config/token.js";
+import { runBrowserLogin } from "../fig/browser-login.js";
 import { AuthError, CancelledError, CliError } from "../util/errors.js";
 import { redactor } from "../util/log.js";
 
@@ -157,16 +158,40 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
   );
 }
 
+/** Whether a PAT is already available (env or saved config). */
+async function hasUsableToken(): Promise<boolean> {
+  if (process.env.FIGMA_TOKEN && process.env.FIGMA_TOKEN.trim().length > 0) {
+    return true;
+  }
+  try {
+    const config = await loadConfig();
+    return typeof config.token === "string" && config.token.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Register the `login` subcommand on the given Commander program. */
 export function registerLoginCommand(program: Command): void {
   program
     .command("login")
     .description("Authenticate with Figma")
-    .action(async () => {
+    .option(
+      "--browser",
+      "also sign in to figma.com in a browser window (enables `--fig` .fig downloads)",
+    )
+    .action(async (flags: { browser?: boolean }) => {
       const isInteractive = Boolean(process.stdin.isTTY);
+      const wantBrowser = flags.browser === true;
 
-      // If no env token and not interactive, bail immediately with guidance.
+      // If no env token and not interactive, bail immediately with guidance —
+      // UNLESS --browser was requested with a token already saved, in which case
+      // the browser flow is standalone (the browser window IS the interaction).
       if (!process.env.FIGMA_TOKEN && !isInteractive) {
+        if (wantBrowser && (await hasUsableToken())) {
+          await runBrowserLogin({ sessionPath: sessionFilePath() });
+          return;
+        }
         throw new AuthError(
           "login requires an interactive terminal; set FIGMA_TOKEN or pipe a token via stdin is not supported — run figma-exporter login in a TTY",
         );
@@ -182,6 +207,9 @@ export function registerLoginCommand(program: Command): void {
           confirmSave: async () => false,
           isInteractive: false,
         });
+        if (wantBrowser) {
+          await runBrowserLogin({ sessionPath: sessionFilePath() });
+        }
         return;
       }
 
@@ -256,6 +284,15 @@ export function registerLoginCommand(program: Command): void {
             "Token not saved. Export FIGMA_TOKEN to skip prompts next time.",
             "not saved",
           );
+        }
+
+        // --browser: also capture a figma.com browser session (for `--fig`).
+        if (wantBrowser) {
+          clack.note(
+            "A browser window will open so you can sign in to figma.com for .fig downloads.",
+            "browser login",
+          );
+          await runBrowserLogin({ sessionPath: sessionFilePath() });
         }
 
         clack.outro(`Logged in as ${result.handle}`);

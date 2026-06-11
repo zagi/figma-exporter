@@ -77,6 +77,8 @@ export function defaultOptions(
     force: false,
     concurrency: 4,
     rpm: 6000,
+    headed: false,
+    figTimeoutS: 120,
     ...overrides,
   };
 }

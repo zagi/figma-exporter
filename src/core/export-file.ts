@@ -91,7 +91,10 @@ export const REGISTERED_KINDS: readonly ArtifactKind[] = [
   "json",
   "pdf",
   "assets",
-  // fig is appended here in phase 9.
+  // `fig` has a registered implementation, but it runs in the pipeline's
+  // separate serial FIG lane (browser-bound) — NOT in `buildRegistry` below.
+  // It belongs here so the resume-notice/describeExportPlan logic counts it.
+  "fig",
 ] as const;
 
 function buildRegistry(ctx: ExportContext): StepDef[] {
@@ -176,13 +179,26 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
         };
       },
     },
-    // fig step is appended here in phase 9.
+    // NOTE: `fig` is intentionally NOT a registry entry — it runs in the
+    // pipeline's separate serial FIG lane so the browser can't gate REST work.
   ];
+}
+
+/** Optional lifecycle hooks for {@link exportFile} (used by the two-lane pipeline). */
+export interface ExportFileHooks {
+  /**
+   * Fired exactly once, right after `beginFile` has reconciled this file's
+   * manifest entry (directory rename done, stale artifacts cleared, identity
+   * upserted). The fig lane awaits this so its own `markDone("fig")` can never
+   * be wiped by the REST lane's `beginFile` artifact-clear. Errors are ignored.
+   */
+  onBegun?: () => void;
 }
 
 export async function exportFile(
   ctx: ExportContext,
   file: PlannedFile,
+  hooks: ExportFileHooks = {},
 ): Promise<FileResult> {
   const start = Date.now();
   const artifacts: Partial<Record<ArtifactKind, ArtifactState>> = {};
@@ -194,6 +210,12 @@ export async function exportFile(
 
   await ensureDir(file.dir);
   const { renamedFrom, orphanedDir } = await ctx.manifest.beginFile(file);
+  // Signal the fig lane that this file's manifest entry now exists/reconciled.
+  try {
+    hooks.onBegun?.();
+  } catch {
+    // A hook must never break the export.
+  }
   if (renamedFrom !== undefined) {
     ctx.report.warn(
       `${file.name}: moved existing output ${renamedFrom} → ${file.dir}`,

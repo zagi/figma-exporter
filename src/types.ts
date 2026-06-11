@@ -4,6 +4,7 @@
  */
 
 import type { FigmaApi } from "./api/client.js";
+import type { FigDownloader } from "./fig/downloader.js";
 
 export interface DiscoveredFile {
   key: string;
@@ -118,6 +119,13 @@ export interface ResolvedOptions {
    * default (400 MB).  Set via --pdf-merge-cap.
    */
   pdfMergeCapMb?: number;
+  /** Run the .fig browser automation with a visible window. Set via --headed. */
+  headed: boolean;
+  /**
+   * Per-file canvas-attach timeout for the .fig download, in seconds (30–600).
+   * Set via --fig-timeout; defaults to 120.
+   */
+  figTimeoutS: number;
 }
 
 /** Progress sink. Phase 6 swaps in a richer wizard reporter. */
@@ -240,4 +248,11 @@ export interface ExportContext {
   manifest: ManifestStore;
   report: Reporter;
   signal?: AbortSignal;
+  /**
+   * Memoized factory for the `.fig` browser downloader. Set by the export
+   * command ONLY when `opts.fig` is true; the fig lane awaits it once per file
+   * (the factory itself caches the single downloader). Absent → no fig work.
+   * The pipeline closes the downloader in a finally if it was ever instantiated.
+   */
+  fig?: () => Promise<FigDownloader>;
 }

@@ -15,15 +15,17 @@
  * themselves stay manual (covered by the e2e, not unit tests).
  */
 
+import { existsSync } from "node:fs";
 import type { FigmaApi } from "../api/client.js";
 import { saveToken } from "../commands/login.js";
 import type { TeamRef } from "../config/config.js";
 import { loadConfig, saveConfig } from "../config/config.js";
-import { configFilePath } from "../config/paths.js";
+import { configFilePath, sessionFilePath } from "../config/paths.js";
 import { resolveToken, validateToken } from "../config/token.js";
 import { discoverTree } from "../core/discover.js";
 import { REGISTERED_KINDS } from "../core/export-file.js";
 import { describeRefFormats, parseTeamRef } from "../core/refs.js";
+import { runBrowserLogin } from "../fig/browser-login.js";
 import type { DiscoveredTree } from "../types.js";
 import { CancelledError, CliError } from "../util/errors.js";
 import { expandTilde } from "../util/fs.js";
@@ -61,6 +63,8 @@ export interface WizardResult {
   selection: Set<string> | "all";
   /** Final output directory. */
   out: string;
+  /** Whether the user opted into the true .fig browser download this run. */
+  fig: boolean;
 }
 
 /** Throw CancelledError if a clack result is the cancel symbol. */
@@ -291,7 +295,48 @@ export async function runWizard(deps: WizardDeps): Promise<WizardResult> {
     out = expandTilde(answer.trim() || DEFAULT_OUT);
   }
 
-  return { api, teamRefs, fileRefs, tree, selection, out };
+  // 6. Optional true .fig download (browser automation). Defaults to YES; if the
+  // user agrees but has no saved browser session, offer to log in right now.
+  // Declining the login turns fig off for this run (with a note) rather than
+  // failing later — the rest of the export still proceeds.
+  const fig = await promptFig(deps);
+
+  return { api, teamRefs, fileRefs, tree, selection, out, fig };
+}
+
+/**
+ * Ask whether to also download true `.fig` files, and ensure a browser session
+ * exists when the user opts in. Returns the effective fig flag for this run.
+ */
+async function promptFig(deps: WizardDeps): Promise<boolean> {
+  const { clack } = deps;
+
+  const want = await clack.confirm({
+    message:
+      "Also download true .fig files via browser automation? (opens figma.com)",
+    initialValue: true,
+  });
+  assertNotCancelled(clack, want);
+  if (!want) return false;
+
+  // Already have a session → good to go.
+  if (existsSync(sessionFilePath())) return true;
+
+  const login = await clack.confirm({
+    message: "Open a browser window to log in to figma.com now?",
+    initialValue: true,
+  });
+  assertNotCancelled(clack, login);
+  if (!login) {
+    clack.note(
+      "Skipping .fig download this run — no browser session. Run `figma-exporter login --browser` later to enable it.",
+      "fig disabled",
+    );
+    return false;
+  }
+
+  await runBrowserLogin({ sessionPath: sessionFilePath() });
+  return true;
 }
 
 /**
@@ -309,6 +354,8 @@ export function describeExportPlan(
     meta: boolean;
     thumbnail: boolean;
     json: boolean;
+    /** Optional so existing callers/tests pass a 5-field opts object unchanged. */
+    fig?: boolean;
   },
   out: string,
 ): string {
@@ -318,6 +365,7 @@ export function describeExportPlan(
     json: opts.json,
     pdf: opts.pdf,
     assets: opts.assets,
+    fig: opts.fig === true,
   };
   const kinds = REGISTERED_KINDS.filter((k) => optMap[k] === true);
   return `Exporting: ${kinds.join(", ")} → ${out}`;

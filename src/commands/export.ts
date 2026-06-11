@@ -13,11 +13,13 @@
  * the limiter/API, discovery, planning, the manifest, and the export run.
  */
 
+import { existsSync } from "node:fs";
 import type { Command } from "commander";
 import { createApi } from "../api/client.js";
 import { createLimiter } from "../api/limiter.js";
 import type { Config } from "../config/config.js";
 import { loadConfig } from "../config/config.js";
+import { sessionFilePath } from "../config/paths.js";
 import { resolveToken } from "../config/token.js";
 import { discoverTree } from "../core/discover.js";
 import { REGISTERED_KINDS } from "../core/export-file.js";
@@ -29,10 +31,14 @@ import {
   parseFileRef,
   parseTeamRef,
 } from "../core/refs.js";
+import type { FigDownloader } from "../fig/downloader.js";
+import { FigAuthError } from "../fig/downloader.js";
+import { createPlaywrightFigDownloader } from "../fig/playwright.js";
 import type {
   ArtifactKind,
   DiscoveredTree,
   PlannedFile,
+  Reporter,
   ResolvedOptions,
 } from "../types.js";
 import { pickReporter } from "../ui/progress.js";
@@ -49,6 +55,9 @@ const RPM_MIN = 5;
 const RPM_MAX = 30;
 const DEFAULT_PDF_MERGE_CAP_MB = 400;
 const PDF_MERGE_CAP_MIN_MB = 50;
+const DEFAULT_FIG_TIMEOUT_S = 120;
+const FIG_TIMEOUT_MIN_S = 30;
+const FIG_TIMEOUT_MAX_S = 600;
 
 /** Raw flag values exactly as Commander hands them back. */
 export interface RawFlags {
@@ -66,6 +75,12 @@ export interface RawFlags {
   yes?: boolean;
   /** Raw string from --pdf-merge-cap <mb>; validated in resolveRunOptions. */
   pdfMergeCap?: string;
+  /** `--fig` enables the true .fig browser download (default false). */
+  fig?: boolean;
+  /** `--headed` shows the browser window during .fig automation. */
+  headed?: boolean;
+  /** Raw string from --fig-timeout <s>; clamped in resolveRunOptions. */
+  figTimeout?: string;
 }
 
 /** Result of resolving flags against config + env (no token, no I/O). */
@@ -137,8 +152,10 @@ function resolveRefs(
  *  - `--yes` implies `--all` and REQUIRES ≥1 team or file ref afterwards.
  *  - `--no-pdf` / `--no-assets` flip the respective artifact flags off.
  *  - concurrency/rpm are integer-parsed and clamped (non-numeric → CliError 2).
+ *  - `--fig` enables the browser .fig download; `--headed` shows the window;
+ *    `--fig-timeout <s>` clamps the per-file canvas wait to [30, 600].
  *
- * `zip`/`fig` are hard-set false here — wired in phase 9/10.
+ * `zip` is hard-set false here — wired in phase 10.
  */
 export function resolveRunOptions(
   rawFlags: RawFlags,
@@ -203,6 +220,15 @@ export function resolveRunOptions(
     pdfMergeCapMb = capMb;
   }
 
+  // --fig-timeout: integer seconds, clamped to [30, 600] (mirrors concurrency/rpm).
+  const figTimeoutS = parseClampedInt(
+    rawFlags.figTimeout,
+    DEFAULT_FIG_TIMEOUT_S,
+    FIG_TIMEOUT_MIN_S,
+    FIG_TIMEOUT_MAX_S,
+    "--fig-timeout",
+  );
+
   const outFromFlag = rawFlags.out !== undefined;
   const out =
     rawFlags.out !== undefined ? expandTilde(rawFlags.out) : DEFAULT_OUT;
@@ -214,7 +240,7 @@ export function resolveRunOptions(
   const opts: ResolvedOptions = {
     out,
     zip: false, // wired in phase 10
-    fig: false, // wired in phase 9
+    fig: rawFlags.fig === true,
     pdf: rawFlags.pdf !== false,
     assets: rawFlags.assets !== false,
     json: true,
@@ -223,6 +249,8 @@ export function resolveRunOptions(
     force: rawFlags.force === true,
     concurrency,
     rpm,
+    headed: rawFlags.headed === true,
+    figTimeoutS,
     ...(pdfMergeCapMb !== undefined ? { pdfMergeCapMb } : {}),
   };
 
@@ -275,6 +303,51 @@ function enabledKinds(opts: ResolvedOptions): ArtifactKind[] {
 }
 
 /**
+ * A downloader-shaped stub that fails fast with {@link FigAuthError} — used when
+ * `--fig` is set but no session file exists. Returning this (instead of the real
+ * browser downloader) means we never launch a browser just to discover there's
+ * no session: the fig lane's first `ensureReady()` fails fast and marks every
+ * file's fig artifact "failed" with the run-login guidance, while the REST lane
+ * runs unaffected. (The `--yes --fig` missing-session case lands here.)
+ */
+function noSessionFigDownloader(): FigDownloader {
+  return {
+    ensureReady: () => Promise.reject(new FigAuthError()),
+    downloadFig: () => Promise.reject(new FigAuthError()),
+    close: () => Promise.resolve(),
+  };
+}
+
+/**
+ * Build the memoized {@link FigDownloader} factory for the pipeline's fig lane.
+ *
+ * Memoized: the first call constructs ONE downloader (the real playwright one
+ * when a session file exists, else the fail-fast stub above) and every later
+ * call returns it — so a single browser is shared across all files and the
+ * pipeline can close it exactly once. The factory is only ever invoked from the
+ * fig lane, so a non-fig run never reaches playwright at all.
+ */
+function makeFigFactory(
+  opts: ResolvedOptions,
+  reporter: Reporter,
+): () => Promise<FigDownloader> {
+  let instance: FigDownloader | undefined;
+  return () => {
+    if (instance) return Promise.resolve(instance);
+    const sessionPath = sessionFilePath();
+    instance = existsSync(sessionPath)
+      ? createPlaywrightFigDownloader({
+          headed: opts.headed,
+          figTimeoutS: opts.figTimeoutS,
+          sessionPath,
+          report: reporter,
+        })
+      : noSessionFigDownloader();
+    return Promise.resolve(instance);
+  };
+}
+
+/**
  * Drive planning → manifest → export and return the process exit code (1 iff
  * any file recorded an error, else 0; empty plan → 0 after a "nothing selected"
  * notice). Shared by both the interactive and non-interactive paths.
@@ -323,6 +396,11 @@ async function runPipeline(args: {
 
   const reporter = await pickReporter({ yes: args.yes });
 
+  // When .fig is enabled, build the memoized downloader factory the pipeline's
+  // fig lane uses. The factory is the single dependency boundary to playwright:
+  // it is only ever called from the fig lane (so a non-fig run never loads it).
+  const fig = opts.fig ? makeFigFactory(opts, reporter) : undefined;
+
   let results: Awaited<ReturnType<typeof runExport>>;
   try {
     results = await runExport(plan, {
@@ -331,6 +409,7 @@ async function runPipeline(args: {
       manifest,
       report: reporter,
       signal,
+      ...(fig ? { fig } : {}),
     });
   } catch (err) {
     reporter.abort?.("export interrupted");
@@ -377,6 +456,15 @@ export function registerExportCommand(program: Command): void {
     .option(
       "--pdf-merge-cap <mb>",
       `max summed PDF part size before keeping parts unmerged (≥ ${PDF_MERGE_CAP_MIN_MB} MB, default ${DEFAULT_PDF_MERGE_CAP_MB})`,
+    )
+    .option(
+      "--fig",
+      "also download the true .fig binary via browser automation (needs `login --browser`)",
+    )
+    .option("--headed", "show the browser window during .fig automation")
+    .option(
+      "--fig-timeout <s>",
+      `per-file editor-load timeout for .fig download (${FIG_TIMEOUT_MIN_S}-${FIG_TIMEOUT_MAX_S}s, default ${DEFAULT_FIG_TIMEOUT_S})`,
     )
     .action(async (rawFlags: RawFlags) => {
       const exitCode = await runExportAction(rawFlags);
@@ -427,7 +515,13 @@ export async function runExportAction(rawFlags: RawFlags): Promise<number> {
           signal: controller.signal,
         });
 
-        const finalOpts: ResolvedOptions = { ...opts, out: wizard.out };
+        // The wizard owns the fig decision interactively (it may have just run a
+        // browser login); fold it into the resolved opts before the pipeline.
+        const finalOpts: ResolvedOptions = {
+          ...opts,
+          out: wizard.out,
+          fig: wizard.fig,
+        };
         return await runPipeline({
           tree: wizard.tree,
           selection: wizard.selection,

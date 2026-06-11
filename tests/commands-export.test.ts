@@ -284,6 +284,66 @@ describe("resolveRunOptions — --pdf-merge-cap", () => {
 });
 
 // ---------------------------------------------------------------------------
+// resolveRunOptions — --fig / --headed / --fig-timeout
+// ---------------------------------------------------------------------------
+
+describe("resolveRunOptions — fig flags", () => {
+  it("defaults: fig off, headed off, figTimeoutS=120", () => {
+    const r = run({ team: [TEAM_URL] });
+    expect(r.opts.fig).toBe(false);
+    expect(r.opts.headed).toBe(false);
+    expect(r.opts.figTimeoutS).toBe(120);
+  });
+
+  it("--fig enables fig", () => {
+    expect(run({ team: [TEAM_URL], fig: true }).opts.fig).toBe(true);
+  });
+
+  it("--headed sets headed", () => {
+    expect(run({ team: [TEAM_URL], headed: true }).opts.headed).toBe(true);
+  });
+
+  it.each([
+    ["29 → clamp to 30", "29", 30],
+    ["30 → 30", "30", 30],
+    ["120 → 120", "120", 120],
+    ["600 → 600", "600", 600],
+    ["601 → clamp to 600", "601", 600],
+    ["0 → clamp to 30", "0", 30],
+  ])("--fig-timeout %s", (_desc, raw, expected) => {
+    expect(run({ team: [TEAM_URL], figTimeout: raw }).opts.figTimeoutS).toBe(
+      expected,
+    );
+  });
+
+  it("non-numeric --fig-timeout → CliError 2", () => {
+    try {
+      run({ team: [TEAM_URL], figTimeout: "soon" });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("--fig-timeout");
+    }
+  });
+
+  it("empty --fig-timeout falls back to the default (120)", () => {
+    expect(run({ team: [TEAM_URL], figTimeout: "" }).opts.figTimeoutS).toBe(
+      120,
+    );
+  });
+
+  it("--fig + --headed + --fig-timeout together", () => {
+    const r = run({
+      team: [TEAM_URL],
+      fig: true,
+      headed: true,
+      figTimeout: "300",
+    });
+    expect(r.opts).toMatchObject({ fig: true, headed: true, figTimeoutS: 300 });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // runPipeline calls reporter.abort when runExport rejects
 // ---------------------------------------------------------------------------
 

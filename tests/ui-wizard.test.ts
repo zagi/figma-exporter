@@ -10,17 +10,33 @@ import type { WizardDeps } from "../src/ui/wizard.js";
 import { describeExportPlan, onboardTeams } from "../src/ui/wizard.js";
 
 describe("describeExportPlan", () => {
-  it("lists only REGISTERED_KINDS that are enabled — default (pdf + assets on)", () => {
-    // REGISTERED_KINDS is ["meta", "thumbnail", "json", "pdf", "assets"] as of phase 8.
-    // Both pdf and assets are registered; when both are enabled they appear.
-    // When assets is disabled it must NOT appear even though it is registered.
+  it("lists every REGISTERED_KIND when all (incl. fig) are enabled", () => {
+    // REGISTERED_KINDS is ["meta","thumbnail","json","pdf","assets","fig"] as of
+    // phase 9. With every kind enabled the echo lists them all, in order.
     const result = describeExportPlan(
-      { pdf: true, assets: true, meta: true, thumbnail: true, json: true },
+      {
+        pdf: true,
+        assets: true,
+        meta: true,
+        thumbnail: true,
+        json: true,
+        fig: true,
+      },
       "./out",
     );
     const registeredStr = REGISTERED_KINDS.join(", ");
     expect(result).toBe(`Exporting: ${registeredStr} → ./out`);
     expect(result).toContain("pdf");
+    expect(result).toContain("assets");
+    expect(result).toContain("fig");
+  });
+
+  it("excludes fig when fig is off (default), even though it is registered", () => {
+    const result = describeExportPlan(
+      { pdf: true, assets: true, meta: true, thumbnail: true, json: true },
+      "./out",
+    );
+    expect(result).not.toContain("fig");
     expect(result).toContain("assets");
   });
 
