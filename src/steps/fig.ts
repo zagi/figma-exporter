@@ -41,10 +41,12 @@ export async function runFigStep(
 
   const downloader = await ctx.fig();
   try {
-    await downloader.ensureReady();
+    // Pass the run signal so an abort can interrupt the (browser-bound, possibly
+    // minutes-long) editor-load / download waits instead of letting them run on.
+    await downloader.ensureReady(ctx.signal);
     const relName = figFileName(file);
     const dest = `${file.dir}/${relName}`;
-    const { bytes } = await downloader.downloadFig(file.key, dest);
+    const { bytes } = await downloader.downloadFig(file.key, dest, ctx.signal);
     return { bytes, path: relName };
   } catch (err) {
     // Re-throw the auth flag unchanged so the lane can fail-fast everything.

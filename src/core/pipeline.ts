@@ -19,11 +19,16 @@
  *
  * Manifest safety: the fig lane records `markDone("fig")` only AFTER the REST
  * lane has run `beginFile` for that file (awaited via an `onBegun` barrier), so
- * a `beginFile` artifact-clear can never wipe a freshly-written fig entry.
+ * a `beginFile` artifact-clear can never wipe a freshly-written fig entry. The
+ * barrier ALWAYS releases (the REST lane fires `onBegun` in a finally with an
+ * `{ ok }` outcome), so a REST-side setup failure — ensureDir/beginFile throwing
+ * before the hook would otherwise fire — can never hang the fig lane: it sees
+ * `{ ok: false }`, records that file's fig as "failed", and continues.
  *
- * Cancellation: either lane observing the aborted signal stops promptly; once
- * both settle we surface a single CancelledError. The downloader (if it was ever
- * instantiated) is always closed in a finally.
+ * Cancellation: either lane observing the aborted signal stops promptly; the fig
+ * lane passes `ctx.signal` into the downloader so an in-flight browser wait is
+ * torn down on abort. Once both lanes settle we surface a single CancelledError.
+ * The downloader (if it was ever instantiated) is always closed in a finally.
  */
 
 import { appendFile } from "node:fs/promises";
@@ -39,6 +44,7 @@ import type {
 } from "../types.js";
 import { CancelledError, isAbortError } from "../util/errors.js";
 import { redactor } from "../util/log.js";
+import type { BegunOutcome } from "./export-file.js";
 import { exportFile } from "./export-file.js";
 import { sweepPartFiles } from "./manifest.js";
 
@@ -62,10 +68,13 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   throw signal.reason instanceof Error ? signal.reason : new CancelledError();
 }
 
-/** A minimal deferred barrier: resolve() releases anyone awaiting promise. */
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
+/** A minimal deferred barrier: resolve(v) releases anyone awaiting promise. */
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
     resolve = r;
   });
   return { promise, resolve };
@@ -85,15 +94,19 @@ export async function runExport(
 
   // Per-file "beginFile has run" barriers, so the fig lane can wait for the REST
   // lane to reconcile a file's manifest entry before it records the fig artifact.
-  const begun = new Map<string, ReturnType<typeof deferred>>();
-  for (const file of plan) begun.set(file.key, deferred());
+  // The resolved BegunOutcome tells the fig lane whether the REST lane's setup
+  // (ensureDir + beginFile) actually succeeded — a `{ ok: false }` means it must
+  // not attempt a download for that file.
+  const begun = new Map<string, ReturnType<typeof deferred<BegunOutcome>>>();
+  for (const file of plan) begun.set(file.key, deferred<BegunOutcome>());
 
   // On abort, release EVERY pending barrier so the fig lane never hangs waiting
   // on a file the (also-cancelled) REST lane skipped before calling beginFile.
-  // The fig lane re-checks the signal right after the await and exits cleanly.
+  // We resolve with { ok: false }; the fig lane re-checks the signal right after
+  // the await and throws before it ever inspects the outcome.
   if (ctx.signal) {
     const releaseAll = () => {
-      for (const d of begun.values()) d.resolve();
+      for (const d of begun.values()) d.resolve({ ok: false });
     };
     if (ctx.signal.aborted) releaseAll();
     else ctx.signal.addEventListener("abort", releaseAll, { once: true });
@@ -123,7 +136,7 @@ export async function runExport(
         limit(() => {
           ctx.report.fileStart(file, i, n);
           return exportFile(ctx, file, {
-            onBegun: () => begun.get(file.key)?.resolve(),
+            onBegun: (outcome) => begun.get(file.key)?.resolve(outcome),
           });
         }),
       ),
@@ -214,7 +227,7 @@ export async function runExport(
 async function runFigLane(
   ctx: ExportContext,
   plan: PlannedFile[],
-  begun: Map<string, ReturnType<typeof deferred>>,
+  begun: Map<string, ReturnType<typeof deferred<BegunOutcome>>>,
   figResults: Map<string, FigOutcome>,
 ): Promise<void> {
   const loginGuidance =
@@ -229,8 +242,18 @@ async function runFigLane(
 
     // Wait for the REST lane to reconcile this file's manifest entry first.
     // (On abort this barrier is force-released, so re-check right after.)
-    await begun.get(file.key)?.promise;
+    const outcome = await begun.get(file.key)?.promise;
     throwIfAborted(ctx.signal);
+
+    // If the REST lane's setup FAILED for this file (ensureDir/beginFile threw),
+    // there's no reconciled manifest entry or output dir — record the fig
+    // artifact as failed and move on without ever calling the downloader.
+    if (outcome?.ok === false) {
+      const message = "file setup failed — see REST errors";
+      figResults.set(file.key, { state: "failed", errorMessage: message });
+      ctx.report.step(file, "fig", "failed", message);
+      continue;
+    }
 
     // Manifest freshness gate (skipped under --force).
     if (!ctx.opts.force && (await ctx.manifest.isFresh(file, "fig"))) {

@@ -12,11 +12,12 @@
  * The session file is written with mode 0600 — it carries live auth cookies.
  */
 
-import { chmod } from "node:fs/promises";
+import { chmod, rename, unlink } from "node:fs/promises";
 import type { Browser, BrowserContext } from "playwright-core";
 import { CliError } from "../util/errors.js";
+import { partFilePath } from "../util/fs.js";
 import * as ui from "./figma-ui.js";
-import { launchBrowserChain } from "./playwright.js";
+import { launchBrowserChain, redactSessionCookies } from "./playwright.js";
 
 export interface BrowserLoginOptions {
   /** Absolute path the authenticated storageState is written to. */
@@ -74,9 +75,25 @@ export async function runBrowserLogin(
       );
     }
 
-    // Persist the authenticated session, then lock it down to 0600.
-    await context.storageState({ path: opts.sessionPath });
-    await chmod(opts.sessionPath, 0o600);
+    // Persist the authenticated session ATOMICALLY (mirror atomicWriteFile):
+    // write to a sibling .part- temp in the SAME dir, chmod 0600 BEFORE the
+    // rename, then rename over the final path. This closes the window where the
+    // session file briefly exists with default (world-readable) permissions
+    // before the chmod lands — the temp is 0600 from the start, and the rename
+    // is atomic, so the live-cookie file is never momentarily exposed.
+    const tmp = partFilePath(opts.sessionPath);
+    try {
+      await context.storageState({ path: tmp });
+      await chmod(tmp, 0o600);
+      await rename(tmp, opts.sessionPath);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
+
+    // Redact the freshly captured cookie values so they can never leak into a
+    // later logged error/URL in this same process (defence-in-depth).
+    await redactSessionCookies(opts.sessionPath);
 
     console.log(`Browser session saved to ${opts.sessionPath}`);
   } finally {

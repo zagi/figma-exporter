@@ -22,7 +22,7 @@
  * failure tears down the cached context so the next file relaunches clean.
  */
 
-import { access, rename } from "node:fs/promises";
+import { access, readFile, rename } from "node:fs/promises";
 import type {
   Browser,
   BrowserContext,
@@ -31,11 +31,32 @@ import type {
   Page,
 } from "playwright-core";
 import type { Reporter } from "../types.js";
-import { CliError } from "../util/errors.js";
+import { CancelledError, CliError } from "../util/errors.js";
 import { partFilePath } from "../util/fs.js";
+import { redactor } from "../util/log.js";
 import type { FigDownloader } from "./downloader.js";
 import { FigAuthError } from "./downloader.js";
 import * as ui from "./figma-ui.js";
+
+/**
+ * Register every cookie value (≥8 chars) from a Playwright storageState file as
+ * a redactor secret, so a live session cookie can never surface in a logged
+ * error message or URL. Best-effort: a missing/unparseable file is ignored
+ * (the caller already gated on the file existing).
+ */
+export async function redactSessionCookies(sessionPath: string): Promise<void> {
+  try {
+    const raw = await readFile(sessionPath, "utf8");
+    const parsed = JSON.parse(raw) as { cookies?: Array<{ value?: unknown }> };
+    for (const cookie of parsed.cookies ?? []) {
+      if (typeof cookie.value === "string" && cookie.value.length >= 8) {
+        redactor.add(cookie.value);
+      }
+    }
+  } catch {
+    // No cookies to redact (missing/corrupt session) — nothing to do.
+  }
+}
 
 export interface PlaywrightFigOptions {
   /** Run with a visible window (true) or headless (false). */
@@ -134,13 +155,29 @@ export function createPlaywrightFigDownloader(
       ? opts.figTimeoutS * 1000
       : ui.CANVAS_TIMEOUT_DEFAULT_MS;
 
-  // Cached across the session. `page` is reused across files; a retry opens a
-  // fresh page. A hard failure nulls `context`/`browser` so the next file
-  // relaunches from scratch.
+  // The download-event wait is bounded by the LARGER of the fixed floor and the
+  // user's --fig-timeout: a long timeout meant for slow editor loads should also
+  // give a large file time to serialize and start downloading (M5).
+  const downloadTimeoutMs =
+    opts.figTimeoutS !== undefined
+      ? Math.max(ui.DOWNLOAD_TIMEOUT_MS, opts.figTimeoutS * 1000)
+      : ui.DOWNLOAD_TIMEOUT_MS;
+
+  // Cached across the session. A FRESH page is opened per downloadFig call (and
+  // again for its single retry), then closed — so DOM/event listeners can't
+  // accumulate across files. The browser+context stay cached; a hard failure
+  // nulls `context`/`browser` so the next file relaunches from scratch.
   let browser: Browser | undefined;
   let context: BrowserContext | undefined;
   let page: Page | undefined;
   let ready = false;
+
+  // Abort safety / mutex. `currentAttempt` holds the in-flight guarded operation
+  // (ensureReady probe or a download attempt) so close() and the abort teardown
+  // can await its settle before/while tearing the browser down — making close()
+  // vs an in-flight attempt safe (C3). The fig lane is the only caller and is
+  // serial, so at most one attempt is ever in flight.
+  let currentAttempt: Promise<unknown> | null = null;
 
   /** Best-effort detail line via the reporter (dropped if no reporter wired). */
   function detail(msg: string): void {
@@ -150,6 +187,11 @@ export function createPlaywrightFigDownloader(
   /** Build the authenticated context (storageState if the session file exists). */
   async function newContext(b: Browser): Promise<BrowserContext> {
     const hasSession = await pathExists(opts.sessionPath);
+    if (hasSession) {
+      // Defence-in-depth: register the session's live cookie values as secrets so
+      // they can never leak into a logged error/URL (cheap; mirrors browser-login).
+      await redactSessionCookies(opts.sessionPath);
+    }
     return b.newContext({
       locale: ui.FIGMA_LOCALE,
       acceptDownloads: true,
@@ -157,7 +199,9 @@ export function createPlaywrightFigDownloader(
     });
   }
 
-  /** Launch + context if not already cached. */
+  // Launch + context if not already cached. SERIAL-CALLER-ONLY: the fig lane is
+  // the sole caller and runs one file at a time, so there is no concurrent
+  // launch to guard against (M3) — concurrency would need its own mutex here.
   async function ensureBrowser(): Promise<BrowserContext> {
     if (context) return context;
     const { chromium } = await import("playwright-core");
@@ -169,27 +213,83 @@ export function createPlaywrightFigDownloader(
     return context;
   }
 
-  async function ensureReady(): Promise<void> {
-    if (ready) return;
-    const ctx = await ensureBrowser();
-    const probe = await ctx.newPage();
-    try {
-      await probe.goto(ui.RECENT_FILES_URL, {
-        waitUntil: "domcontentloaded",
-        timeout: ui.GOTO_TIMEOUT_MS,
-      });
-      if (isAuthBounce(pathnameOf(probe.url()))) {
-        throw new FigAuthError();
+  /**
+   * Run one browser-bound operation under abort protection (the MUTEX, C2/C3).
+   *
+   * While `fn` runs we:
+   *  - record it as `currentAttempt` so `close()` (or a second abort) can await
+   *    its settle before tearing the browser down — close-vs-in-flight is safe;
+   *  - register an abort listener that tears the context/browser down
+   *    (`resetContext`), which rejects any in-flight Playwright wait inside `fn`
+   *    PROMPTLY (the slow editor-load / download waits would otherwise run on).
+   *
+   * On abort the torn-down wait surfaces a "Target closed"-style error; because
+   * `signal.aborted` is set we rethrow a {@link CancelledError} instead. We map
+   * to a cancel ONLY when the signal actually aborted, so a genuine browser
+   * crash is never silently reclassified as a user cancel.
+   */
+  async function runGuarded<T>(
+    signal: AbortSignal | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) throw new CancelledError();
+
+    let onAbort: (() => void) | undefined;
+    const run = (async () => {
+      if (signal) {
+        onAbort = () => {
+          // Tear the browser down so in-flight waits reject; ignore its result
+          // (resetContext never throws). The next file relaunches from scratch.
+          void resetContext();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
       }
+      try {
+        return await fn();
+      } catch (err) {
+        // An abort that tore the context down manifests as a "closed" error —
+        // surface it as a cancellation (only when the signal really aborted).
+        if (signal?.aborted) throw new CancelledError();
+        throw err;
+      } finally {
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    })();
+
+    currentAttempt = run;
+    try {
+      return await run;
     } finally {
-      await probe.close().catch(() => {});
+      // Only clear if no later attempt replaced it (serial caller → it won't).
+      if (currentAttempt === run) currentAttempt = null;
     }
+  }
+
+  async function ensureReady(signal?: AbortSignal): Promise<void> {
+    if (ready) return;
+    await runGuarded(signal, async () => {
+      const ctx = await ensureBrowser();
+      const probe = await ctx.newPage();
+      try {
+        await probe.goto(ui.RECENT_FILES_URL, {
+          waitUntil: "domcontentloaded",
+          timeout: ui.GOTO_TIMEOUT_MS,
+        });
+        if (isAuthBounce(pathnameOf(probe.url()))) {
+          throw new FigAuthError();
+        }
+      } finally {
+        await probe.close().catch(() => {});
+      }
+    });
     ready = true;
   }
 
-  /** Open (or reuse) the shared page. */
-  async function getPage(): Promise<Page> {
-    if (page && !page.isClosed()) return page;
+  /** Open a FRESH page (closing any previous one first) — see M2 on newPage. */
+  async function freshPage(): Promise<Page> {
+    if (page && !page.isClosed()) {
+      await page.close().catch(() => {});
+    }
     const ctx = await ensureBrowser();
     page = await ctx.newPage();
     return page;
@@ -247,9 +347,10 @@ export function createPlaywrightFigDownloader(
     await p.waitForTimeout(ui.SETTLE_TIMEOUT_MS);
 
     // ARM the download listener BEFORE issuing the keystrokes, so a fast
-    // download can't fire before we're listening.
+    // download can't fire before we're listening. The wait is bounded by the
+    // download timeout (the larger of the floor and --fig-timeout — M5).
     const downloadPromise = p.waitForEvent("download", {
-      timeout: ui.DOWNLOAD_TIMEOUT_MS,
+      timeout: downloadTimeoutMs,
     });
 
     // Quick actions → type the query → settle → Enter.
@@ -273,7 +374,7 @@ export function createPlaywrightFigDownloader(
         throw new Error(`fig download failed: ${failure}`);
       }
 
-      const { readFile, stat } = await import("node:fs/promises");
+      const { stat } = await import("node:fs/promises");
       const size = (await stat(partPath)).size;
       if (size <= 1024) {
         throw new Error(
@@ -325,26 +426,32 @@ export function createPlaywrightFigDownloader(
   async function downloadFig(
     fileKey: string,
     destPath: string,
+    signal?: AbortSignal,
   ): Promise<{ bytes: number }> {
-    await ensureReady();
+    await ensureReady(signal);
 
-    // First attempt on the reused page.
+    // First attempt on a FRESH page (M2: a new page per file, so editor DOM /
+    // event listeners can't accumulate across files). The guard makes an abort
+    // tear the attempt down promptly and surface a CancelledError.
     try {
-      const p = await getPage();
-      return await attempt(p, fileKey, destPath);
+      return await runGuarded(signal, async () => {
+        const p = await freshPage();
+        return attempt(p, fileKey, destPath);
+      });
     } catch (firstErr) {
-      // Auth failures are fatal — never retried here (the lane fails fast).
+      // Cancellation and auth failures are fatal — never retried here (the lane
+      // fails fast on auth; an abort must stop, not retry).
+      if (firstErr instanceof CancelledError) throw firstErr;
       if (firstErr instanceof FigAuthError) throw firstErr;
 
-      // RETRY ONCE on a FRESH page. Close the stale page first.
-      if (page && !page.isClosed()) {
-        await page.close().catch(() => {});
-      }
-      page = undefined;
+      // RETRY ONCE on another FRESH page (freshPage closes the stale one first).
       try {
-        const fresh = await getPage();
-        return await attempt(fresh, fileKey, destPath);
+        return await runGuarded(signal, async () => {
+          const fresh = await freshPage();
+          return attempt(fresh, fileKey, destPath);
+        });
       } catch (retryErr) {
+        if (retryErr instanceof CancelledError) throw retryErr;
         if (retryErr instanceof FigAuthError) throw retryErr;
         // Retry also failed: tear the context down so the NEXT file relaunches,
         // then surface the error.
@@ -355,6 +462,10 @@ export function createPlaywrightFigDownloader(
   }
 
   async function close(): Promise<void> {
+    // Wait for any in-flight attempt to settle before tearing down, so close()
+    // can't race a live attempt (C3). The attempt has its own catch, so awaiting
+    // it here never throws into close().
+    if (currentAttempt) await currentAttempt.catch(() => {});
     await resetContext();
   }
 

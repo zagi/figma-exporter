@@ -29,15 +29,28 @@ export interface FigDownloader {
    * authenticated. Throws {@link FigAuthError} when the session is missing or
    * expired (the caller fails the fig work fast rather than retrying login).
    * Idempotent: safe to call before every file.
+   *
+   * `signal` (when supplied) lets an in-flight launch/probe be interrupted: an
+   * abort closes the page/context so the pending navigation rejects promptly,
+   * and the implementation rethrows a {@link CancelledError}.
    */
-  ensureReady(): Promise<void>;
+  ensureReady(signal?: AbortSignal): Promise<void>;
   /**
    * Download the `.fig` for `fileKey` to `destPath` (an absolute path). Resolves
    * with the byte count on success. Throws {@link FigAuthError} if the session
    * turns out to be unauthenticated mid-run, or a generic Error on any other
    * failure (the implementation owns its own single retry on a fresh page).
+   *
+   * `signal` (when supplied) interrupts an in-flight download attempt: an abort
+   * tears the page/context down so the long editor-load / download waits reject
+   * promptly, and the implementation rethrows a {@link CancelledError} (it never
+   * classifies a real crash as a cancel).
    */
-  downloadFig(fileKey: string, destPath: string): Promise<{ bytes: number }>;
+  downloadFig(
+    fileKey: string,
+    destPath: string,
+    signal?: AbortSignal,
+  ): Promise<{ bytes: number }>;
   /** Tear down the browser/context. Never throws. */
   close(): Promise<void>;
 }

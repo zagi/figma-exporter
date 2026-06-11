@@ -8,12 +8,19 @@
 
 import { writeFile } from "node:fs/promises";
 import { FigAuthError, type FigDownloader } from "../../src/fig/downloader.js";
+import { CancelledError } from "../../src/util/errors.js";
 
-/** How the fake should respond to `downloadFig` for a given file key. */
+/**
+ * How the fake should respond to `downloadFig` for a given file key.
+ *  - `hang`: never resolves on its own — it only settles when the abort signal
+ *    fires, rejecting with a CancelledError. Mirrors the real downloader's
+ *    abort teardown so the abort-interrupt test can fire mid-flight.
+ */
 export type FigBehavior =
   | { kind: "ok"; content?: string }
   | { kind: "error"; message?: string }
-  | { kind: "auth" };
+  | { kind: "auth" }
+  | { kind: "hang" };
 
 export interface FakeFigOptions {
   /** Per-file-key behaviour. Defaults to `{ kind: "ok" }` for unlisted keys. */
@@ -31,11 +38,16 @@ export class FakeFigDownloader implements FigDownloader {
   downloadCalls: string[] = [];
   /** Per-key call counts for downloadFig (asserts "once per file"). */
   downloadCallCounts: Record<string, number> = {};
+  /** Whether ensureReady was last handed an AbortSignal (asserts wiring). */
+  ensureReadySawSignal = false;
+  /** Whether downloadFig was last handed an AbortSignal (asserts wiring). */
+  downloadSawSignal = false;
 
   constructor(private readonly opts: FakeFigOptions = {}) {}
 
-  ensureReady(): Promise<void> {
+  ensureReady(signal?: AbortSignal): Promise<void> {
     this.ensureReadyCalls += 1;
+    this.ensureReadySawSignal = signal !== undefined;
     if (this.opts.ensureReadyError) {
       return Promise.reject(this.opts.ensureReadyError);
     }
@@ -45,8 +57,10 @@ export class FakeFigDownloader implements FigDownloader {
   async downloadFig(
     fileKey: string,
     destPath: string,
+    signal?: AbortSignal,
   ): Promise<{ bytes: number }> {
     this.downloadCalls.push(fileKey);
+    this.downloadSawSignal = signal !== undefined;
     this.downloadCallCounts[fileKey] =
       (this.downloadCallCounts[fileKey] ?? 0) + 1;
 
@@ -60,6 +74,19 @@ export class FakeFigDownloader implements FigDownloader {
     }
     if (behavior.kind === "error") {
       throw new Error(behavior.message ?? "fake fig download failed");
+    }
+    if (behavior.kind === "hang") {
+      // Resolve ONLY when the signal aborts — emulates an in-flight Playwright
+      // wait that the abort teardown rejects with a CancelledError.
+      return new Promise<{ bytes: number }>((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new CancelledError());
+          return;
+        }
+        signal?.addEventListener("abort", () => reject(new CancelledError()), {
+          once: true,
+        });
+      });
     }
 
     // ok: write fake .fig content so tests can read it back.

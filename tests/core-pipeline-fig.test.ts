@@ -34,6 +34,8 @@ import type {
   DiscoveredTree,
   ExportContext,
   ManifestDoc,
+  ManifestStore,
+  PlannedFile,
 } from "../src/types.js";
 import { defaultOptions, RecordingReporter } from "./helpers/export-context.js";
 import { FakeFigDownloader } from "./helpers/fake-fig.js";
@@ -109,13 +111,20 @@ async function readManifest(): Promise<ManifestDoc> {
 async function figCtx(
   fake: FigDownloader | undefined,
   opts: Partial<ReturnType<typeof defaultOptions>> = {},
-): Promise<{ ctx: ExportContext; reporter: RecordingReporter }> {
+  /** Optionally wrap the opened manifest (e.g. to fail beginFile for one key). */
+  wrapManifest?: (m: ManifestStore) => ManifestStore,
+): Promise<{
+  ctx: ExportContext;
+  reporter: RecordingReporter;
+  manifest: ManifestStore;
+}> {
   const api = createApi({
     token: "fig-token-123456",
     baseUrl: mock.baseUrl,
     limiter: createLimiter({ rpm: 6000 }),
   });
-  const manifest = await openManifest(outRoot);
+  const opened = await openManifest(outRoot);
+  const manifest = wrapManifest ? wrapManifest(opened) : opened;
   const reporter = new RecordingReporter();
   const ctx: ExportContext = {
     api,
@@ -124,7 +133,7 @@ async function figCtx(
     report: reporter,
     ...(fake ? { fig: async () => fake } : {}),
   };
-  return { ctx, reporter };
+  return { ctx, reporter, manifest };
 }
 
 const dirOf = (name: string, key: string) =>
@@ -318,5 +327,117 @@ describe("fig lane — cancellation", () => {
     await expect(runExport(plan, cancelledCtx)).rejects.toMatchObject({
       name: "CancelledError",
     });
+  });
+
+  // C2: an abort fired while a download is IN FLIGHT must interrupt it promptly
+  // (the test timeout is the guard — a never-settling hang would time out) and
+  // the downloader must be closed in the finally. The fake's `hang` mode resolves
+  // ONLY on signal abort, standing in for a torn-down Playwright wait.
+  it("rejects CancelledError promptly when aborted mid-download; closes the downloader", async () => {
+    const fake = new FakeFigDownloader({
+      defaultBehavior: { kind: "hang" },
+    });
+    const plan = buildPlan(tree(2), "all", outRoot);
+    const ac = new AbortController();
+    const { ctx } = await figCtx(fake);
+    const runningCtx: ExportContext = { ...ctx, signal: ac.signal };
+
+    const runPromise = runExport(plan, runningCtx);
+
+    // Wait until the lane has actually started an (in-flight) download, THEN
+    // abort — so we exercise the in-flight interrupt path, not a pre-run abort.
+    const start = Date.now();
+    while (fake.downloadCalls.length === 0) {
+      if (Date.now() - start > 4000) throw new Error("download never started");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    ac.abort();
+
+    await expect(runPromise).rejects.toMatchObject({ name: "CancelledError" });
+    // The downloader was instantiated, so the pipeline's finally closed it.
+    expect(fake.closeCalls).toBe(1);
+    // The fig step passed the run signal into the downloader (wiring assertion).
+    expect(fake.downloadSawSignal).toBe(true);
+  });
+});
+
+// C1: a REST-side setup failure (beginFile rejects) for file 1 must NOT hang the
+// fig lane. The barrier always releases with { ok: false }; the fig lane records
+// that file's fig "failed" and continues. runExport RESOLVES (test timeout is the
+// guard), file 1 fig "failed", file 2 fig "done".
+describe("fig lane — REST setup failure does not deadlock the barrier (C1)", () => {
+  it("resolves with file 1 fig failed, file 2 fig done when beginFile rejects for file 1", async () => {
+    const fake = new FakeFigDownloader();
+    const plan = buildPlan(tree(2), "all", outRoot);
+    const failKey = plan[0]?.key;
+    expect(failKey).toBeDefined();
+
+    // Wrap the real manifest so beginFile rejects for file 1 only.
+    const { ctx } = await figCtx(fake, {}, (m) => ({
+      ...m,
+      beginFile: (file: PlannedFile) => {
+        if (file.key === failKey) {
+          return Promise.reject(new Error("EACCES: permission denied"));
+        }
+        return m.beginFile(file);
+      },
+    }));
+
+    const results = await runExport(plan, ctx);
+    const byKey = Object.fromEntries(results.map((r) => [r.key, r]));
+
+    // File 1: setup failed → fig failed with the explicit message; REST recorded
+    // a file-level error and produced no artifacts.
+    const k0 = plan[0]?.key as string;
+    const k1 = plan[1]?.key as string;
+    expect(byKey[k0]?.artifacts.fig).toBe("failed");
+    expect(
+      byKey[k0]?.errors.some((e) => /file setup failed/.test(e.message)),
+    ).toBe(true);
+    const figErr0 = byKey[k0]?.errors.find((e) => e.step === "fig");
+    expect(figErr0?.message).toMatch(/file setup failed — see REST errors/);
+
+    // File 2: unaffected — REST done, fig done, and it was the only download.
+    expect(byKey[k1]?.artifacts.fig).toBe("done");
+    expect(byKey[k1]?.artifacts.meta).toBe("done");
+    expect(fake.downloadCalls).toEqual([k1]);
+
+    // The downloader was used (file 2 downloaded), so it was closed once.
+    expect(fake.closeCalls).toBe(1);
+  });
+});
+
+// Barrier-guarantee (review gap 5): the fig lane's markDone("fig") must land
+// AFTER beginFile's artifact clear, so a lastModified-changed beginFile (which
+// wipes artifacts) can never erase a freshly-written fig entry. The onBegun
+// barrier enforces this ordering; assert the final manifest keeps the fig entry.
+describe("fig lane — markDone lands after beginFile artifact-clear (gap 5)", () => {
+  it("keeps the fig entry in the manifest even when beginFile clears artifacts", async () => {
+    // Seed a stale manifest: file present with an OLD lastModified and a stale
+    // fig artifact. On this run beginFile sees the new lastModified and clears
+    // artifacts; the fig lane must then re-record fig AFTER that clear.
+    const fake = new FakeFigDownloader();
+    const plan = buildPlan(tree(1), "all", outRoot);
+    const key = plan[0]?.key as string;
+
+    // First run with an older lastModified to populate a fig artifact on disk.
+    const stalePlan: PlannedFile[] = plan.map((f) => ({
+      ...f,
+      lastModified: "2025-01-01T00:00:00Z",
+    }));
+    await runExport(stalePlan, (await figCtx(new FakeFigDownloader())).ctx);
+
+    // Second run with the NEWER lastModified (the default fixture clock). The
+    // beginFile artifact-clear fires; the fig lane re-downloads and re-records.
+    const results = await runExport(plan, (await figCtx(fake)).ctx);
+    expect(results[0]?.artifacts.fig).toBe("done");
+
+    // The persisted manifest must still carry the fig entry (not wiped by the
+    // beginFile clear) with the updated lastModified.
+    const doc = await readManifest();
+    expect(doc.files[key]?.lastModified.value).toBe("2026-01-01T00:00:00Z");
+    expect(doc.files[key]?.artifacts.fig?.path).toBe("Components.fig");
+    // And the second run actually re-downloaded (proves the clear happened).
+    expect(fake.downloadCalls).toEqual([key]);
   });
 });

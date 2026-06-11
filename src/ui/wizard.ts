@@ -311,6 +311,9 @@ export async function runWizard(deps: WizardDeps): Promise<WizardResult> {
 async function promptFig(deps: WizardDeps): Promise<boolean> {
   const { clack } = deps;
 
+  // Asymmetry by design: the `--fig` CLI flag defaults OFF (opt-in for scripts),
+  // but the interactive wizard defaults this prompt to YES — the true .fig is the
+  // product's core ask, so a human running interactively should get it by default.
   const want = await clack.confirm({
     message:
       "Also download true .fig files via browser automation? (opens figma.com)",

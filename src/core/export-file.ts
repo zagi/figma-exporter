@@ -184,15 +184,28 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
   ];
 }
 
+/**
+ * Outcome handed to {@link ExportFileHooks.onBegun}: did the file's setup
+ * (ensureDir + beginFile) succeed? `{ ok: false }` means the manifest entry was
+ * NEVER reconciled (an EACCES/ENOSPC etc. threw before/at beginFile), so the fig
+ * lane must NOT attempt a download for this file — there is no on-disk dir to
+ * write into and the REST lane is about to reject for it.
+ */
+export type BegunOutcome = { ok: true } | { ok: false };
+
 /** Optional lifecycle hooks for {@link exportFile} (used by the two-lane pipeline). */
 export interface ExportFileHooks {
   /**
-   * Fired exactly once, right after `beginFile` has reconciled this file's
-   * manifest entry (directory rename done, stale artifacts cleared, identity
-   * upserted). The fig lane awaits this so its own `markDone("fig")` can never
-   * be wiped by the REST lane's `beginFile` artifact-clear. Errors are ignored.
+   * Fired EXACTLY ONCE, always — in a `finally` around the setup block — so the
+   * fig lane's barrier can never hang even when `ensureDir`/`beginFile` throws.
+   *
+   * On success it fires AFTER `beginFile` reconciled this file's manifest entry
+   * (directory rename done, stale artifacts cleared, identity upserted), so the
+   * fig lane's `markDone("fig")` can never be wiped by the `beginFile`
+   * artifact-clear. The outcome tells the fig lane whether setup succeeded.
+   * Errors thrown by the hook itself are ignored.
    */
-  onBegun?: () => void;
+  onBegun?: (outcome: BegunOutcome) => void;
 }
 
 export async function exportFile(
@@ -208,13 +221,52 @@ export async function exportFile(
   // turn, bail before touching the filesystem or manifest.
   throwIfAborted(ctx.signal);
 
-  await ensureDir(file.dir);
-  const { renamedFrom, orphanedDir } = await ctx.manifest.beginFile(file);
-  // Signal the fig lane that this file's manifest entry now exists/reconciled.
+  // Setup: create the output dir and reconcile the manifest entry. This MUST
+  // always tell the fig lane whether it succeeded — if ensureDir/beginFile
+  // throws (EACCES/ENOSPC), the fig lane's barrier would otherwise await this
+  // file's deferred FOREVER and Promise.all would never settle. So fire onBegun
+  // in a `finally` with an { ok } outcome no matter what.
+  //
+  // A NON-cancellation setup failure is recorded as a file-level error and we
+  // return a FileResult right here (no steps run) — exportFile rejects ONLY on
+  // cancellation, so the two-lane pipeline keeps draining and resolves. The fig
+  // lane, seeing { ok: false }, marks this file's fig "failed" without a download.
+  let renamedFrom: string | undefined;
+  let orphanedDir: string | undefined;
+  let setupOk = false;
+  let setupError: unknown;
   try {
-    hooks.onBegun?.();
-  } catch {
-    // A hook must never break the export.
+    await ensureDir(file.dir);
+    const reconciled = await ctx.manifest.beginFile(file);
+    renamedFrom = reconciled.renamedFrom;
+    orphanedDir = reconciled.orphanedDir;
+    setupOk = true;
+  } catch (err) {
+    setupError = err;
+  } finally {
+    // Signal the fig lane: on success the manifest entry now exists/reconciled
+    // (so its markDone("fig") is safe); on failure it must skip this file.
+    try {
+      hooks.onBegun?.(setupOk ? { ok: true } : { ok: false });
+    } catch {
+      // A hook must never break the export.
+    }
+  }
+  if (!setupOk) {
+    // Cancellation during setup aborts the whole export (consistent with steps).
+    if (isCancellation(setupError)) throw setupError;
+    const message =
+      setupError instanceof Error ? setupError.message : String(setupError);
+    errors.push({ step: "meta", message: `file setup failed: ${message}` });
+    ctx.report.step(file, "meta", "failed", `file setup failed: ${message}`);
+    return {
+      key: file.key,
+      name: file.name,
+      relDir: file.relDir,
+      durationMs: Date.now() - start,
+      artifacts,
+      errors,
+    };
   }
   if (renamedFrom !== undefined) {
     ctx.report.warn(

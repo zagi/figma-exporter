@@ -327,7 +327,7 @@ function noSessionFigDownloader(): FigDownloader {
  * pipeline can close it exactly once. The factory is only ever invoked from the
  * fig lane, so a non-fig run never reaches playwright at all.
  */
-function makeFigFactory(
+export function makeFigFactory(
   opts: ResolvedOptions,
   reporter: Reporter,
 ): () => Promise<FigDownloader> {
@@ -459,12 +459,12 @@ export function registerExportCommand(program: Command): void {
     )
     .option(
       "--fig",
-      "also download the true .fig binary via browser automation (needs `login --browser`)",
+      "also download the true .fig binary via browser automation (needs `login --browser`; the interactive wizard asks and defaults to yes)",
     )
     .option("--headed", "show the browser window during .fig automation")
     .option(
       "--fig-timeout <s>",
-      `per-file editor-load timeout for .fig download (${FIG_TIMEOUT_MIN_S}-${FIG_TIMEOUT_MAX_S}s, default ${DEFAULT_FIG_TIMEOUT_S})`,
+      `bounds the per-file editor-load AND download waits for .fig download (${FIG_TIMEOUT_MIN_S}-${FIG_TIMEOUT_MAX_S}s, default ${DEFAULT_FIG_TIMEOUT_S})`,
     )
     .action(async (rawFlags: RawFlags) => {
       const exitCode = await runExportAction(rawFlags);
@@ -488,14 +488,21 @@ export async function runExportAction(rawFlags: RawFlags): Promise<number> {
   const resolved = resolveRunOptions(rawFlags, config, process.env);
   const { opts } = resolved;
 
+  // Decide interactive vs non-interactive. Non-interactive when --yes OR no TTY.
+  const interactive = !resolved.yes && Boolean(process.stdin.isTTY);
+
+  // `--headed` only affects the .fig browser automation. On the non-interactive
+  // path without `--fig` it is inert — warn rather than silently ignore it. An
+  // interactive run can still enable fig via the wizard, so we don't warn there.
+  if (rawFlags.headed === true && !opts.fig && !interactive) {
+    process.stderr.write("warning: --headed has no effect without --fig\n");
+  }
+
   // Single-SIGINT abort: cancel the run cooperatively (full two-signal
   // hard-exit polish is phase 10). CancelledError → 130 via runCli.
   const controller = new AbortController();
   const onSigint = () => controller.abort(new CancelledError());
   process.once("SIGINT", onSigint);
-
-  // Decide interactive vs non-interactive. Non-interactive when --yes OR no TTY.
-  const interactive = !resolved.yes && Boolean(process.stdin.isTTY);
 
   try {
     const limiter = createLimiter({ rpm: opts.rpm });

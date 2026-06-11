@@ -5,8 +5,12 @@
  * artifact-flag → ResolvedOptions mapping.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  makeFigFactory,
   type RawFlags,
   resolveRunOptions,
   runExportAction,
@@ -17,8 +21,10 @@ import * as tokenModule from "../src/config/token.js";
 import * as discoveryModule from "../src/core/discover.js";
 import * as manifestModule from "../src/core/manifest.js";
 import * as pipelineModule from "../src/core/pipeline.js";
+import { FigAuthError } from "../src/fig/downloader.js";
 import * as progressModule from "../src/ui/progress.js";
 import { CliError } from "../src/util/errors.js";
+import { defaultOptions, RecordingReporter } from "./helpers/export-context.js";
 
 const EMPTY_CONFIG: Config = { version: 1 };
 const CONFIG_WITH_TEAMS: Config = {
@@ -415,5 +421,50 @@ describe("runPipeline calls reporter.abort on runExport rejection", () => {
 
     expect(abortCalls).toContain("export interrupted");
     vi.restoreAllMocks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// makeFigFactory: NO session file → fail-fast FigAuthError (M6). This never
+// loads playwright — the factory returns the no-session stub when the session
+// file is absent, so ensureReady rejects with the run-login guidance.
+// ---------------------------------------------------------------------------
+
+describe("makeFigFactory — no session file", () => {
+  let prevXdg: string | undefined;
+  let cfgDir: string;
+
+  beforeEach(async () => {
+    // Point the config dir at a fresh empty temp dir so sessionFilePath() can't
+    // find a session — guaranteeing the no-session branch (no browser launch).
+    prevXdg = process.env.XDG_CONFIG_HOME;
+    cfgDir = await mkdtemp(path.join(tmpdir(), "fe-nosession-"));
+    process.env.XDG_CONFIG_HOME = cfgDir;
+  });
+  afterEach(async () => {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    await rm(cfgDir, { recursive: true, force: true });
+  });
+
+  it("returns a downloader whose ensureReady rejects FigAuthError (names login --browser)", async () => {
+    const factory = makeFigFactory(
+      defaultOptions({ fig: true }),
+      new RecordingReporter(),
+    );
+    const downloader = await factory();
+
+    // ensureReady fails fast with auth guidance — and no playwright was imported
+    // (the stub is pure; constructing it never touches playwright-core).
+    await expect(downloader.ensureReady()).rejects.toSatisfy(
+      (e: unknown) =>
+        e instanceof FigAuthError &&
+        /login --browser/.test((e as Error).message),
+    );
+    // downloadFig is equally fatal, and close() is a safe no-op.
+    await expect(
+      downloader.downloadFig("anyKey", "/tmp/x.fig"),
+    ).rejects.toBeInstanceOf(FigAuthError);
+    await expect(downloader.close()).resolves.toBeUndefined();
   });
 });
