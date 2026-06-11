@@ -24,6 +24,8 @@ function isTeamRef(v: unknown): v is TeamRef {
   );
 }
 
+// isConfig intentionally ignores unknown keys — forward-compat: future versions
+// may add fields; older builds should still load and round-trip without error.
 function isConfig(v: unknown): v is Config {
   if (typeof v !== "object" || v === null) return false;
   const obj = v as Record<string, unknown>;

@@ -24,7 +24,7 @@ export async function performLogout(): Promise<LogoutResult> {
     const config = await loadConfig();
     if (config.token !== undefined) {
       const { token: _removed, ...rest } = config;
-      await saveConfig(rest as typeof config);
+      await saveConfig(rest);
       removedToken = true;
     }
   } catch {

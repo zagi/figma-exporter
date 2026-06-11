@@ -4,6 +4,7 @@ import { configFilePath } from "../config/paths.js";
 import type { FigmaUserInfo } from "../config/token.js";
 import { validateToken } from "../config/token.js";
 import { AuthError, CancelledError, CliError } from "../util/errors.js";
+import { redactor } from "../util/log.js";
 
 const MAX_ATTEMPTS = 3;
 
@@ -11,6 +12,8 @@ export interface LoginDeps {
   promptToken: () => Promise<string | symbol>;
   validateFn: (token: string) => Promise<FigmaUserInfo>;
   confirmSave: (message: string) => Promise<boolean | symbol>;
+  /** Whether the session is interactive (TTY). Controls prompting behaviour. */
+  isInteractive: boolean;
 }
 
 export interface LoginResult {
@@ -23,15 +26,37 @@ export interface LoginResult {
 /**
  * Pure login logic — no clack, no process.exit. Testable in isolation.
  *
- * If FIGMA_TOKEN is set, validates it and reports without prompting.
- * Otherwise prompts up to MAX_ATTEMPTS times, then throws AuthError(3).
+ * If FIGMA_TOKEN is set:
+ *   - Registers the token with the redactor before validation.
+ *   - Validates it and reports without prompting.
+ *   - Interactive only: offers confirmSave.
+ *   - Non-interactive: skips the save prompt and prints a note.
+ * Otherwise:
+ *   - Non-interactive: throws AuthError(3) immediately.
+ *   - Interactive: prompts up to MAX_ATTEMPTS times, then throws AuthError(3).
  * Throws CancelledError (exitCode 130) on cancel (symbol from prompt).
  */
 export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
-  const envToken = process.env.FIGMA_TOKEN;
+  const envToken = process.env.FIGMA_TOKEN?.trim();
 
   if (envToken && envToken.length > 0) {
+    // Register with redactor before validation so any error messages are safe.
+    redactor.add(envToken);
     const info = await deps.validateFn(envToken);
+
+    if (!deps.isInteractive) {
+      // Non-interactive: env token is sufficient; no save prompt needed.
+      console.log(
+        `Logged in as ${info.handle} (token from FIGMA_TOKEN env). Env tokens don't need saving.`,
+      );
+      return {
+        handle: info.handle,
+        email: info.email,
+        saved: false,
+        source: "env",
+      };
+    }
+
     const savePath = configFilePath();
     const save = await deps.confirmSave(
       `Save token to ${savePath}? (file mode 600)`,
@@ -57,6 +82,12 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
     };
   }
 
+  if (!deps.isInteractive) {
+    throw new AuthError(
+      "login requires an interactive terminal; set FIGMA_TOKEN or pipe a token via stdin is not supported — run figma-exporter login in a TTY",
+    );
+  }
+
   let lastError: AuthError | undefined;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const raw = await deps.promptToken();
@@ -69,6 +100,9 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
       lastError = new AuthError("empty token");
       continue;
     }
+
+    // Register with redactor before validation so any error messages are safe.
+    redactor.add(token);
 
     let info: FigmaUserInfo;
     try {
@@ -121,11 +155,26 @@ export function registerLoginCommand(program: Command): void {
     .command("login")
     .description("Authenticate with Figma")
     .action(async () => {
-      // Non-TTY stdin check
-      if (!process.stdin.isTTY) {
+      const isInteractive = Boolean(process.stdin.isTTY);
+
+      // If no env token and not interactive, bail immediately with guidance.
+      if (!process.env.FIGMA_TOKEN && !isInteractive) {
         throw new AuthError(
           "login requires an interactive terminal; set FIGMA_TOKEN or pipe a token via stdin is not supported — run figma-exporter login in a TTY",
         );
+      }
+
+      // Non-interactive with env token: performLogin handles it without clack.
+      if (!isInteractive) {
+        await performLogin({
+          promptToken: async () => {
+            throw new AuthError("should not prompt in non-interactive mode");
+          },
+          validateFn: async (token: string) => validateToken(token),
+          confirmSave: async () => false,
+          isInteractive: false,
+        });
+        return;
       }
 
       // Lazy-load clack so the module can be imported in tests without a TTY
@@ -186,6 +235,7 @@ export function registerLoginCommand(program: Command): void {
           confirmSave: async (message: string) => {
             return clack.confirm({ message });
           },
+          isInteractive: true,
         });
 
         if (result.source === "env") {

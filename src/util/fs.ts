@@ -133,8 +133,14 @@ export async function atomicWriteFile(
   );
 
   try {
-    await writeFile(tmp, data);
+    await writeFile(
+      tmp,
+      data,
+      options.mode !== undefined ? { mode: options.mode } : undefined,
+    );
     if (options.mode !== undefined) {
+      // Belt-and-braces: chmod after write guards against a pre-existing tmp
+      // with permissive bits surviving the open() call on some platforms.
       await chmod(tmp, options.mode);
     }
     await rename(tmp, filePath);

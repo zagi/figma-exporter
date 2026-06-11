@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import * as fsp from "node:fs/promises";
 import {
   mkdir,
   mkdtemp,
@@ -10,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   atomicWriteFile,
   atomicWriteJson,
@@ -18,6 +19,8 @@ import {
   PART_SUFFIX_PATTERN,
   sanitizeName,
 } from "../src/util/fs.js";
+
+vi.mock("node:fs/promises", { spy: true });
 
 // ---------------------------------------------------------------------------
 // sanitizeName
@@ -211,6 +214,41 @@ describe("atomicWriteFile", () => {
     await atomicWriteFile(dest, "no mode set");
     const content = await readFile(dest, "utf8");
     expect(content).toBe("no mode set");
+  });
+
+  it("passes mode to writeFile at creation time when mode is requested", async () => {
+    // vi.mock("node:fs/promises", { spy: true }) at the top of this file makes
+    // all exports auto-spied. vi.mocked() retrieves the tracked spy so we can
+    // inspect call arguments — confirming { mode: 0o600 } is passed at file
+    // creation time, not only after chmod.
+    const spy = vi.mocked(fsp.writeFile);
+    spy.mockClear();
+    const dest = join(tmpDir, "spy-mode.txt");
+    await atomicWriteFile(dest, "secret data", { mode: 0o600 });
+    // Find the call that wrote the .part- temp file
+    const modeCall = spy.mock.calls.find(
+      (args) =>
+        typeof args[0] === "string" &&
+        PART_SUFFIX_PATTERN.test(args[0] as string),
+    );
+    expect(modeCall).toBeDefined();
+    // Third argument should be an object containing mode: 0o600
+    expect(modeCall?.[2]).toEqual(expect.objectContaining({ mode: 0o600 }));
+  });
+
+  it("passes undefined (not a mode object) to writeFile when no mode requested", async () => {
+    const spy = vi.mocked(fsp.writeFile);
+    spy.mockClear();
+    const dest = join(tmpDir, "spy-nomode.txt");
+    await atomicWriteFile(dest, "no mode data");
+    const modeCall = spy.mock.calls.find(
+      (args) =>
+        typeof args[0] === "string" &&
+        PART_SUFFIX_PATTERN.test(args[0] as string),
+    );
+    expect(modeCall).toBeDefined();
+    // Third argument should be undefined when no mode is requested
+    expect(modeCall?.[2]).toBeUndefined();
   });
 });
 

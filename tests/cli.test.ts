@@ -1,7 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import * as http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 
 // Suppress commander's stderr noise (unknown option messages, etc.) in tests.
@@ -90,6 +91,90 @@ describe("runCli exit codes", () => {
         delete process.env.XDG_CONFIG_HOME;
       } else {
         process.env.XDG_CONFIG_HOME = savedXdg;
+      }
+      if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("runCli login — FIGMA_TOKEN + non-TTY + in-process Figma API stub", () => {
+  let server: http.Server;
+  let baseUrl: string;
+
+  // Start an in-process HTTP server that mimics the Figma /v1/me endpoint.
+  // The server is shared across tests in this describe block.
+  const startServer = (): Promise<{ server: http.Server; baseUrl: string }> =>
+    new Promise((resolve) => {
+      const s = http.createServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ handle: "ci-bot", email: "ci@example.com" }));
+      });
+      s.listen(0, "127.0.0.1", () => {
+        const addr = s.address() as { port: number };
+        resolve({ server: s, baseUrl: `http://127.0.0.1:${addr.port}` });
+      });
+    });
+
+  afterAll(
+    () =>
+      new Promise<void>((resolve) => {
+        if (server) {
+          server.close(() => resolve());
+        } else {
+          resolve();
+        }
+      }),
+  );
+
+  it("returns 0 and logs handle when FIGMA_TOKEN set and stdin is non-TTY", async () => {
+    ({ server, baseUrl } = await startServer());
+
+    let tmpDir: string | undefined;
+    let savedXdg: string | undefined;
+    let savedToken: string | undefined;
+    let savedApiBase: string | undefined;
+
+    try {
+      tmpDir = await mkdtemp(join(tmpdir(), "fe-cli-envtoken-"));
+      savedXdg = process.env.XDG_CONFIG_HOME;
+      savedToken = process.env.FIGMA_TOKEN;
+      savedApiBase = process.env.FIGMA_API_BASE;
+
+      process.env.XDG_CONFIG_HOME = tmpDir;
+      process.env.FIGMA_TOKEN = "ci-integration-test-token-abc123";
+      process.env.FIGMA_API_BASE = baseUrl;
+
+      // Capture console.log output (performLogin uses it in non-interactive mode)
+      const logOutput: string[] = [];
+      const consoleSpy = vi
+        .spyOn(console, "log")
+        .mockImplementation((...args: unknown[]) => {
+          logOutput.push(args.join(" "));
+        });
+
+      try {
+        const code = await runCli(["login"]);
+        expect(code).toBe(0);
+        // The output should mention the handle returned by the stub
+        expect(logOutput.some((line) => line.includes("ci-bot"))).toBe(true);
+      } finally {
+        consoleSpy.mockRestore();
+      }
+    } finally {
+      if (savedXdg === undefined) {
+        delete process.env.XDG_CONFIG_HOME;
+      } else {
+        process.env.XDG_CONFIG_HOME = savedXdg;
+      }
+      if (savedToken === undefined) {
+        delete process.env.FIGMA_TOKEN;
+      } else {
+        process.env.FIGMA_TOKEN = savedToken;
+      }
+      if (savedApiBase === undefined) {
+        delete process.env.FIGMA_API_BASE;
+      } else {
+        process.env.FIGMA_API_BASE = savedApiBase;
       }
       if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
     }
