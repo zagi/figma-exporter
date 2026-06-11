@@ -37,7 +37,8 @@ import type {
 } from "../types.js";
 import { pickReporter } from "../ui/progress.js";
 import { describeExportPlan, runWizard } from "../ui/wizard.js";
-import { CancelledError, CliError } from "../util/errors.js";
+import { CancelledError, CliError, DiscoveryError } from "../util/errors.js";
+import { expandTilde } from "../util/fs.js";
 
 const DEFAULT_OUT = "./figma-export";
 const DEFAULT_CONCURRENCY = 2;
@@ -178,7 +179,8 @@ export function resolveRunOptions(
   );
 
   const outFromFlag = rawFlags.out !== undefined;
-  const out = rawFlags.out ?? DEFAULT_OUT;
+  const out =
+    rawFlags.out !== undefined ? expandTilde(rawFlags.out) : DEFAULT_OUT;
 
   // `--all` OR `--yes` → export everything; otherwise the wizard asks.
   const selection: "all" | undefined =
@@ -295,13 +297,19 @@ async function runPipeline(args: {
 
   const reporter = await pickReporter({ yes: args.yes });
 
-  const results = await runExport(plan, {
-    api,
-    opts,
-    manifest,
-    report: reporter,
-    signal,
-  });
+  let results: Awaited<ReturnType<typeof runExport>>;
+  try {
+    results = await runExport(plan, {
+      api,
+      opts,
+      manifest,
+      report: reporter,
+      signal,
+    });
+  } catch (err) {
+    reporter.abort?.("export interrupted");
+    throw err;
+  }
 
   // reporter.done prints the summary table; the terminal outro closes the run
   // (and, interactively, the clack session) with a one-line verdict.
@@ -325,7 +333,7 @@ export function registerExportCommand(program: Command): void {
       "team URL or id to export (repeatable); overrides saved teams",
     )
     .option("--file <ref...>", "file URL or key to export (repeatable)")
-    .option("--out <dir>", "output directory", DEFAULT_OUT)
+    .option("--out <dir>", `output directory (default: ${DEFAULT_OUT})`)
     .option("--no-pdf", "skip PDF export")
     .option("--no-assets", "skip image-asset export")
     .option("--force", "re-export everything, ignoring the manifest")
@@ -403,6 +411,12 @@ export async function runExportAction(rawFlags: RawFlags): Promise<number> {
           },
         });
       } catch (err) {
+        // Surface DiscoveryError warnings before the cancel frame.
+        if (err instanceof DiscoveryError) {
+          for (const w of err.warnings) {
+            clack.log.error(`discovery: ${w}`);
+          }
+        }
         // Give clack a clean cancel frame before runCli maps the exit code.
         if (err instanceof CancelledError) clack.cancel("Cancelled.");
         throw err;

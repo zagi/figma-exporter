@@ -125,6 +125,8 @@ export interface Reporter {
   ): void;
   warn(msg: string): void;
   done(results: FileResult[]): void;
+  /** Stop any active progress display with an error message. No-op if idle. */
+  abort?(message?: string): void;
 }
 
 // ---------------------------------------------------------------------------

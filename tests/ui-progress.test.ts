@@ -5,9 +5,15 @@
  * and the errors.log pointer line.
  */
 
-import { describe, expect, it } from "vitest";
-import type { FileResult } from "../src/types.js";
-import { formatDuration, formatSummaryTable } from "../src/ui/progress.js";
+import { describe, expect, it, vi } from "vitest";
+import type { FileResult, PlannedFile } from "../src/types.js";
+import {
+  type ClackLike,
+  formatDuration,
+  formatSummaryTable,
+  PlainReporter,
+  PrettyReporter,
+} from "../src/ui/progress.js";
 
 const MIXED: FileResult[] = [
   {
@@ -107,5 +113,97 @@ describe("formatDuration", () => {
     [3_725_000, "62m 05s"],
   ])("%dms → %s", (ms, expected) => {
     expect(formatDuration(ms)).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PlainReporter.abort
+// ---------------------------------------------------------------------------
+
+describe("PlainReporter.abort", () => {
+  it("logs the message to console", () => {
+    const lines: string[] = [];
+    const spy = vi
+      .spyOn(console, "log")
+      .mockImplementation((...args: unknown[]) => {
+        lines.push(args.join(" "));
+      });
+    try {
+      const r = new PlainReporter();
+      r.abort?.("export interrupted");
+      expect(lines).toContain("export interrupted");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("abort with no message still calls console.log", () => {
+    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const r = new PlainReporter();
+      r.abort?.();
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PrettyReporter.abort
+// ---------------------------------------------------------------------------
+
+const fakePlanned: PlannedFile = {
+  key: "k1",
+  name: "F",
+  relDir: "r",
+  dir: "/d",
+  thumbnailUrl: null,
+  lastModified: "2026-01-01T00:00:00Z",
+  lastModifiedSource: "listing",
+  team: null,
+  project: null,
+};
+
+describe("PrettyReporter.abort", () => {
+  it("calls spin.stop when spinner is active", () => {
+    const stopped: string[] = [];
+    const spinStub = {
+      start: () => {},
+      stop: (msg: string) => {
+        stopped.push(msg);
+      },
+      message: () => {},
+    };
+    const clackStub = {
+      log: {
+        info: () => {},
+        error: () => {},
+        warn: () => {},
+        message: () => {},
+      },
+      spinner: () => spinStub,
+      outro: () => {},
+    };
+    const r = new PrettyReporter(clackStub as unknown as ClackLike);
+    // Activate the spinner by calling fileStart.
+    r.fileStart(fakePlanned, 0, 1);
+    r.abort?.("export interrupted");
+    expect(stopped).toContain("export interrupted");
+  });
+
+  it("abort is a no-op when no spinner is active", () => {
+    const clackStub = {
+      log: {
+        info: () => {},
+        error: () => {},
+        warn: () => {},
+        message: () => {},
+      },
+      spinner: () => ({ start: () => {}, stop: () => {}, message: () => {} }),
+      outro: () => {},
+    };
+    const r = new PrettyReporter(clackStub as unknown as ClackLike);
+    expect(() => r.abort?.("msg")).not.toThrow();
   });
 });

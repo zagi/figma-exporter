@@ -9,13 +9,14 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   atomicWriteFile,
   atomicWriteJson,
   ensureDir,
+  expandTilde,
   PART_SUFFIX_PATTERN,
   sanitizeName,
 } from "../src/util/fs.js";
@@ -329,5 +330,43 @@ describe("PART_SUFFIX_PATTERN", () => {
 
   it("does not match a regular file name", () => {
     expect(PART_SUFFIX_PATTERN.test("file.txt")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// expandTilde
+// ---------------------------------------------------------------------------
+
+describe("expandTilde", () => {
+  it("expands bare ~ to homedir", () => {
+    expect(expandTilde("~")).toBe(homedir());
+  });
+
+  it("expands ~/foo to homedir()/foo", () => {
+    expect(expandTilde("~/foo")).toBe(`${homedir()}/foo`);
+  });
+
+  it("expands ~/a/b/c to homedir()/a/b/c", () => {
+    expect(expandTilde("~/a/b/c")).toBe(`${homedir()}/a/b/c`);
+  });
+
+  it("does NOT expand ~x (tilde not followed by / or end-of-string)", () => {
+    expect(expandTilde("~x")).toBe("~x");
+  });
+
+  it("does NOT expand /abs/path", () => {
+    expect(expandTilde("/abs/path")).toBe("/abs/path");
+  });
+
+  it("does NOT expand relative/path", () => {
+    expect(expandTilde("relative/path")).toBe("relative/path");
+  });
+
+  it("does NOT expand empty string", () => {
+    expect(expandTilde("")).toBe("");
+  });
+
+  it("does NOT expand a path with ~ in the middle", () => {
+    expect(expandTilde("foo/~/bar")).toBe("foo/~/bar");
   });
 });

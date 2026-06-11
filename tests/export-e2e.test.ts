@@ -182,6 +182,42 @@ describe("export e2e (non-interactive --yes)", () => {
   );
 
   it(
+    "unknown team → exit 2 AND stderr contains per-team reason",
+    async () => {
+      const stderrLines: string[] = [];
+      const stderrWrite = vi
+        .spyOn(process.stderr, "write")
+        .mockImplementation((chunk) => {
+          stderrLines.push(
+            typeof chunk === "string" ? chunk : chunk.toString(),
+          );
+          return true;
+        });
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        // Use a team id that the mock server does not know (returns 404).
+        const code = await runCli([
+          "--yes",
+          "--team",
+          "999999999",
+          "--out",
+          outDir,
+          "--rpm",
+          "30",
+        ]);
+        expect(code).toBe(2);
+        // stderr must contain a line that mentions the bad team id.
+        const combined = stderrLines.join("\n");
+        expect(combined).toMatch(/999999999/);
+      } finally {
+        stderrWrite.mockRestore();
+        logSpy.mockRestore();
+      }
+    },
+    E2E_TIMEOUT,
+  );
+
+  it(
     "a failing file yields exit 1 and writes errors.log",
     async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});

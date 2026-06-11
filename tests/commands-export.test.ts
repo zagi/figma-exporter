@@ -5,9 +5,19 @@
  * artifact-flag → ResolvedOptions mapping.
  */
 
-import { describe, expect, it } from "vitest";
-import { type RawFlags, resolveRunOptions } from "../src/commands/export.js";
+import { describe, expect, it, vi } from "vitest";
+import {
+  type RawFlags,
+  resolveRunOptions,
+  runExportAction,
+} from "../src/commands/export.js";
 import type { Config } from "../src/config/config.js";
+import * as configModule from "../src/config/config.js";
+import * as tokenModule from "../src/config/token.js";
+import * as discoveryModule from "../src/core/discover.js";
+import * as manifestModule from "../src/core/manifest.js";
+import * as pipelineModule from "../src/core/pipeline.js";
+import * as progressModule from "../src/ui/progress.js";
 import { CliError } from "../src/util/errors.js";
 
 const EMPTY_CONFIG: Config = { version: 1 };
@@ -222,5 +232,80 @@ describe("resolveRunOptions — artifact flags & out", () => {
     const r = run({ team: [TEAM_URL] });
     expect(r.opts.out).toBe("./figma-export");
     expect(r.outFromFlag).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runPipeline calls reporter.abort when runExport rejects
+// ---------------------------------------------------------------------------
+
+describe("runPipeline calls reporter.abort on runExport rejection", () => {
+  it("calls reporter.abort when runExport throws", async () => {
+    const abortCalls: (string | undefined)[] = [];
+    const stubReporter = {
+      fileStart: () => {},
+      step: () => {},
+      warn: () => {},
+      done: () => {},
+      abort: (msg?: string) => {
+        abortCalls.push(msg);
+      },
+    };
+
+    vi.spyOn(configModule, "loadConfig").mockResolvedValue({
+      version: 1,
+      teams: [{ id: "111111111", name: "T" }],
+    });
+    vi.spyOn(tokenModule, "resolveToken").mockResolvedValue({
+      token: "tok",
+      source: "env",
+    });
+    vi.spyOn(discoveryModule, "discoverTree").mockResolvedValue({
+      teams: [
+        {
+          id: "111111111",
+          name: "T",
+          projects: [
+            {
+              id: "p1",
+              name: "P",
+              files: [
+                {
+                  key: "AAAAAAAAAAAAAAAA",
+                  name: "F",
+                  thumbnailUrl: null,
+                  lastModified: "2026-01-01T00:00:00Z",
+                  lastModifiedSource: "listing",
+                  team: { id: "111111111", name: "T" },
+                  project: { id: "p1", name: "P" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      directFiles: [],
+      warnings: [],
+    });
+    vi.spyOn(manifestModule, "openManifest").mockResolvedValue({
+      isFresh: async () => false,
+      beginFile: async () => ({}),
+      markDone: async () => {},
+      markSkipped: async () => {},
+      save: async () => {},
+    });
+    vi.spyOn(progressModule, "pickReporter").mockResolvedValue(stubReporter);
+    vi.spyOn(pipelineModule, "runExport").mockRejectedValue(
+      new Error("pipeline boom"),
+    );
+
+    try {
+      await runExportAction({ yes: true, team: ["111111111"] });
+    } catch {
+      // Expected to rethrow.
+    }
+
+    expect(abortCalls).toContain("export interrupted");
+    vi.restoreAllMocks();
   });
 });

@@ -6,7 +6,7 @@ import { Command, CommanderError } from "commander";
 import { registerExportCommand } from "./commands/export.js";
 import { registerLoginCommand } from "./commands/login.js";
 import { registerLogoutCommand } from "./commands/logout.js";
-import { CliError } from "./util/errors.js";
+import { CliError, DiscoveryError } from "./util/errors.js";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json") as { version: string };
@@ -61,6 +61,12 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       // Unknown option, excess/missing args, etc. → usage error
       return 2;
+    }
+    if (err instanceof DiscoveryError) {
+      for (const w of err.warnings) {
+        process.stderr.write(`discovery: ${w}\n`);
+      }
+      return err.exitCode;
     }
     if (err instanceof CliError) {
       return err.exitCode;

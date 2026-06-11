@@ -164,6 +164,10 @@ export class PlainReporter implements Reporter {
     const table = formatSummaryTable(results);
     if (table) console.log(table);
   }
+
+  abort(message?: string): void {
+    console.log(message ?? "");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +260,13 @@ export class PrettyReporter implements Reporter {
     if (table) {
       // Render the table as a single info block so clack frames it consistently.
       this.clack.log.info(table);
+    }
+  }
+
+  abort(message?: string): void {
+    if (this.spin) {
+      this.spin.stop(message ?? "");
+      this.spin = undefined;
     }
   }
 }

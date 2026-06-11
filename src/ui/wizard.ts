@@ -22,9 +22,11 @@ import { loadConfig, saveConfig } from "../config/config.js";
 import { configFilePath } from "../config/paths.js";
 import { resolveToken, validateToken } from "../config/token.js";
 import { discoverTree } from "../core/discover.js";
+import { REGISTERED_KINDS } from "../core/export-file.js";
 import { describeRefFormats, parseTeamRef } from "../core/refs.js";
 import type { DiscoveredTree } from "../types.js";
-import { CancelledError } from "../util/errors.js";
+import { CancelledError, CliError } from "../util/errors.js";
+import { expandTilde } from "../util/fs.js";
 import { promptScope } from "./select.js";
 
 /** Default output directory when the user accepts the prompt's default. */
@@ -120,7 +122,7 @@ async function resolveTokenInteractive(deps: WizardDeps): Promise<string> {
  *
  * Only called when the user supplied no `--team`/`--file` refs.
  */
-async function onboardTeams(
+export async function onboardTeams(
   deps: WizardDeps,
   api: FigmaApi,
 ): Promise<string[]> {
@@ -139,6 +141,8 @@ async function onboardTeams(
   );
 
   const collected: TeamRef[] = [];
+  let consecutiveFailures = 0;
+  const MAX_FAILURES = 5;
 
   for (;;) {
     const raw = await clack.text({
@@ -162,10 +166,18 @@ async function onboardTeams(
     try {
       const resp = await api.getTeamProjects(teamId);
       teamName = resp.name;
+      consecutiveFailures = 0; // reset on success
       spin.stop(`Access confirmed: ${teamName}`);
     } catch (err) {
       spin.stop("No access");
       if (err instanceof CancelledError) throw err;
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= MAX_FAILURES) {
+        throw new CliError(
+          `could not verify any team after ${MAX_FAILURES} attempts — check the URL and your token scopes`,
+          2,
+        );
+      }
       const reason = err instanceof Error ? err.message : String(err);
       clack.log.error(`Could not access team ${teamId}: ${reason}`);
       // Re-prompt for this slot.
@@ -276,7 +288,7 @@ export async function runWizard(deps: WizardDeps): Promise<WizardResult> {
       initialValue: DEFAULT_OUT,
     });
     assertNotCancelled(clack, answer);
-    out = answer.trim() || DEFAULT_OUT;
+    out = expandTilde(answer.trim() || DEFAULT_OUT);
   }
 
   return { api, teamRefs, fileRefs, tree, selection, out };
@@ -284,14 +296,29 @@ export async function runWizard(deps: WizardDeps): Promise<WizardResult> {
 
 /**
  * The echo line printed right before the export starts, reflecting the enabled
- * artifact kinds. PURE so it can be unit-tested and reused by both paths.
+ * artifact kinds that have registered step implementations (REGISTERED_KINDS ∩ opts).
+ * PURE so it can be unit-tested and reused by both paths.
+ *
+ * Only lists kinds that will ACTUALLY run in the current phase — self-extends
+ * automatically when later phases append to REGISTERED_KINDS.
  */
 export function describeExportPlan(
-  opts: { pdf: boolean; assets: boolean },
+  opts: {
+    pdf: boolean;
+    assets: boolean;
+    meta: boolean;
+    thumbnail: boolean;
+    json: boolean;
+  },
   out: string,
 ): string {
-  const kinds = ["meta", "thumbnail", "json"];
-  if (opts.pdf) kinds.push("pdf");
-  if (opts.assets) kinds.push("assets");
+  const optMap: Record<string, boolean> = {
+    meta: opts.meta,
+    thumbnail: opts.thumbnail,
+    json: opts.json,
+    pdf: opts.pdf,
+    assets: opts.assets,
+  };
+  const kinds = REGISTERED_KINDS.filter((k) => optMap[k] === true);
   return `Exporting: ${kinds.join(", ")} → ${out}`;
 }

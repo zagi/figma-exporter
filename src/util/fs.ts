@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 /** Matches the .part-<pid>-<rand> suffix used for atomic writes. */
@@ -106,6 +107,17 @@ export function sanitizeName(name: string): string {
 /** Create a directory and all parents if they don't exist. */
 export async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });
+}
+
+/**
+ * Expand a leading `~` or `~/` to the user's home directory.
+ * Only expands when the path is exactly `~` or starts with `~/`.
+ * All other forms (e.g. `~user`, `/abs`, `rel`) are returned as-is.
+ */
+export function expandTilde(p: string): string {
+  if (p === "~") return homedir();
+  if (p.startsWith("~/")) return `${homedir()}/${p.slice(2)}`;
+  return p;
 }
 
 /**
