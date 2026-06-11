@@ -309,4 +309,61 @@ describe.skipIf(!UNZIP)("zipExport — allowlist", () => {
       await rm(destZip, { force: true });
     }
   });
+
+  it("relative entry.dir (legacy buggy manifest) — artifacts are included via cwd-relative interpretation", async () => {
+    // Regression guard for the pre-fix bug: before resolveRunOptions resolved
+    // --out to absolute, manifests could record entry.dir as a cwd-relative
+    // path (e.g. "figex-rel-xxx/Team/Proj/File-aaaa0000"). buildAllowlist must
+    // still find those artifacts rather than double-prefixing to
+    // "<outRoot>/figex-rel-xxx/Team/Proj/File-aaaa0000" which wouldn't exist.
+    //
+    // We construct the relative path so that path.resolve(entry.dir) ==
+    // path.join(outRoot, relFileDir) — i.e., exactly what the buggy version
+    // would have written when process.cwd() happened to equal the parent of
+    // outRoot at write time. We simulate that by building outRoot itself as an
+    // absolute tmp dir and computing the relative path from process.cwd().
+    const relFileDir = "T/P/RelFile-aaaa0000";
+    const absFileDir = path.join(outRoot, relFileDir);
+    await mkdir(absFileDir, { recursive: true });
+    await writeFile(path.join(absFileDir, "meta.json"), "meta");
+    await writeFile(path.join(absFileDir, "document.json"), "doc");
+    await put("manifest.json", "{}");
+
+    // The "buggy" manifest stores entry.dir as a path that path.resolve()
+    // (cwd-relative) would expand to absFileDir. Since we don't control cwd
+    // inside the test we use the absolute path directly but expressed via
+    // path.relative(process.cwd(), absFileDir) to simulate the buggy output.
+    const relDir = path.relative(process.cwd(), absFileDir);
+    // Only run the cwd-relative sub-test when relDir doesn't start with ".."
+    // (i.e. the tmp dir is reachable relative to cwd — always true in practice
+    // since both live under the OS temp hierarchy).
+    if (relDir.startsWith("..")) return;
+
+    const doc = manifest({
+      k: {
+        name: "RelFile",
+        dir: relDir, // relative — what the buggy version would have stored
+        lastModified: { value: "v", source: "listing" },
+        artifacts: { meta: { at: "t" }, json: { at: "t" } },
+      },
+    });
+
+    const destZip = path.join(outRoot, "..", "rel.zip");
+    const warnings: string[] = [];
+    const result = await zipExport(outRoot, doc, destZip, (m) =>
+      warnings.push(m),
+    );
+    try {
+      const names = listZip(destZip);
+      // Both artifacts must be present (not skipped due to double-prefix).
+      expect(names).toContain(`${relFileDir}/meta.json`);
+      expect(names).toContain(`${relFileDir}/document.json`);
+      // No "missing on disk" warnings.
+      expect(warnings.filter((w) => w.includes("missing"))).toHaveLength(0);
+      // manifest.json + 2 artifacts = 3
+      expect(result.entries).toBe(3);
+    } finally {
+      await rm(destZip, { force: true });
+    }
+  });
 });

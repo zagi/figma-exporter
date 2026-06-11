@@ -229,15 +229,24 @@ describe("resolveRunOptions — artifact flags & out", () => {
     expect(run({ team: [TEAM_URL], force: true }).opts.force).toBe(true);
   });
 
-  it("--out sets out and marks outFromFlag", () => {
+  it("--out sets out and marks outFromFlag; result is always absolute", () => {
     const r = run({ team: [TEAM_URL], out: "/tmp/custom" });
     expect(r.opts.out).toBe("/tmp/custom");
+    expect(path.isAbsolute(r.opts.out)).toBe(true);
     expect(r.outFromFlag).toBe(true);
   });
 
-  it("default out is ./figma-export and outFromFlag is false", () => {
+  it("a relative --out is resolved to absolute", () => {
+    const r = run({ team: [TEAM_URL], out: "./my-export" });
+    expect(path.isAbsolute(r.opts.out)).toBe(true);
+    expect(r.opts.out).toBe(path.resolve("./my-export"));
+    expect(r.outFromFlag).toBe(true);
+  });
+
+  it("default out resolves to absolute <cwd>/figma-export and outFromFlag is false", () => {
     const r = run({ team: [TEAM_URL] });
-    expect(r.opts.out).toBe("./figma-export");
+    expect(path.isAbsolute(r.opts.out)).toBe(true);
+    expect(r.opts.out).toBe(path.resolve("./figma-export"));
     expect(r.outFromFlag).toBe(false);
   });
 });

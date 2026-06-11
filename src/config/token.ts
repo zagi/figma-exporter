@@ -81,7 +81,9 @@ export async function validateToken(token: string): Promise<FigmaUserInfo> {
     });
   } catch (err) {
     throw new CliError(
-      `network error contacting Figma API: ${err instanceof Error ? err.message : String(err)}`,
+      redactor.redact(
+        `network error contacting Figma API: ${err instanceof Error ? err.message : String(err)}`,
+      ),
       1,
     );
   }

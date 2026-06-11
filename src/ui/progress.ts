@@ -20,6 +20,7 @@ import type {
   Reporter,
 } from "../types.js";
 import { ARTIFACT_KINDS } from "../types.js";
+import { redactor } from "../util/log.js";
 
 // ---------------------------------------------------------------------------
 // Shared glyphs + small formatters (pure).
@@ -264,7 +265,7 @@ export class PlainReporter implements Reporter {
   }
 
   warn(msg: string): void {
-    console.log(`warning: ${msg}`);
+    console.log(`warning: ${redactor.redact(msg)}`);
   }
 
   done(results: FileResult[], opts: { wallMs?: number } = {}): void {
@@ -355,7 +356,7 @@ export class PrettyReporter implements Reporter {
   }
 
   warn(msg: string): void {
-    this.clack.log.warn(msg);
+    this.clack.log.warn(redactor.redact(msg));
   }
 
   done(results: FileResult[], opts: { wallMs?: number } = {}): void {

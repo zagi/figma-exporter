@@ -169,9 +169,33 @@ async function buildAllowlist(
   }
 
   for (const entry of Object.values(doc.files)) {
-    const fileDirAbs = path.isAbsolute(entry.dir)
-      ? entry.dir
-      : path.join(outRoot, entry.dir);
+    // Since resolveRunOptions now resolves --out to absolute, entry.dir is
+    // absolute in all manifests written by the current tool.  For legacy or
+    // hand-edited manifests that carry a RELATIVE dir we try both
+    // interpretations and pick the one that exists inside the output root:
+    //   1. cwd-relative (path.resolve(entry.dir)) — what the buggy pre-fix
+    //      version wrote when --out was relative (e.g. "./acme/Team/File-…").
+    //   2. outRoot-relative (path.resolve(outRoot, entry.dir)) — what a
+    //      hand-edited manifest or future tool variation would intend.
+    // If neither resolves inside the root we warn + skip (existing behaviour).
+    let fileDirAbs: string;
+    if (path.isAbsolute(entry.dir)) {
+      fileDirAbs = entry.dir;
+    } else {
+      // Try cwd-relative first (migration of manifests written before this fix).
+      const cwdAbs = path.resolve(entry.dir);
+      const cwdRel = path.relative(outRoot, cwdAbs);
+      if (
+        !cwdRel.startsWith("..") &&
+        cwdRel !== "" &&
+        (await pathExists(cwdAbs))
+      ) {
+        fileDirAbs = cwdAbs;
+      } else {
+        // Fall back to outRoot-relative (hand-edited / future convention).
+        fileDirAbs = path.resolve(outRoot, entry.dir);
+      }
+    }
     // The archive-relative dir: make it relative to the output root and POSIX.
     const relDirNative = path.relative(outRoot, fileDirAbs);
     const fileRelDir = relDirNative.split(path.sep).join("/");

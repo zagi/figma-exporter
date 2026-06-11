@@ -14,6 +14,7 @@
  */
 
 import { existsSync } from "node:fs";
+import path from "node:path";
 import type { Command } from "commander";
 import { createApi } from "../api/client.js";
 import { createLimiter } from "../api/limiter.js";
@@ -236,7 +237,9 @@ export function resolveRunOptions(
 
   const outFromFlag = rawFlags.out !== undefined;
   const out =
-    rawFlags.out !== undefined ? expandTilde(rawFlags.out) : DEFAULT_OUT;
+    rawFlags.out !== undefined
+      ? path.resolve(expandTilde(rawFlags.out))
+      : path.resolve(DEFAULT_OUT);
 
   // `--all` OR `--yes` → export everything; otherwise the wizard asks.
   const selection: "all" | undefined =

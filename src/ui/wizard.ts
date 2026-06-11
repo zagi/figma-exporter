@@ -16,6 +16,7 @@
  */
 
 import { existsSync } from "node:fs";
+import path from "node:path";
 import type { FigmaApi } from "../api/client.js";
 import { saveToken } from "../commands/login.js";
 import type { TeamRef } from "../config/config.js";
@@ -321,7 +322,7 @@ export async function runWizard(deps: WizardDeps): Promise<WizardResult> {
       initialValue: DEFAULT_OUT,
     });
     assertNotCancelled(clack, answer);
-    out = expandTilde(answer.trim() || DEFAULT_OUT);
+    out = path.resolve(expandTilde(answer.trim() || DEFAULT_OUT));
   }
 
   // 6. Optional true .fig download (browser automation). Defaults to YES; if the

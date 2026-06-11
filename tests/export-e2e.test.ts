@@ -11,6 +11,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   access,
   mkdtemp,
@@ -494,6 +495,55 @@ describe.skipIf(!UNZIP)("export e2e — --zip", () => {
         expect(names).toContain("errors.log");
       } finally {
         logSpy.mockRestore();
+      }
+    },
+    E2E_TIMEOUT,
+  );
+
+  it(
+    "REGRESSION: --out with a RELATIVE path — zip contains document.json entries (not near-empty)",
+    async () => {
+      // Before the fix, resolveRunOptions did NOT resolve --out to absolute.
+      // buildPlan stored entry.dir as a RELATIVE path. buildAllowlist's
+      // path.isAbsolute(entry.dir) was false → path.join(outRoot, entry.dir)
+      // double-prefixed to e.g. "<out>/<out>/Team/…" → artifacts missing on
+      // disk → zip contained ONLY manifest.json while exiting 0.
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      // Use a unique relative dir name under cwd so runs don't clash.
+      const relSuffix = randomBytes(4).toString("hex");
+      const relOut = `./figex-rel-${relSuffix}`;
+      const absOut = join(process.cwd(), `figex-rel-${relSuffix}`);
+      try {
+        const code = await runCli([
+          "--yes",
+          "--team",
+          NUMERIC_TEAM_URL,
+          "--out",
+          relOut, // <-- relative path; the regression the reviewer demanded
+          "--rpm",
+          "30",
+          "--no-pdf",
+          "--no-assets",
+          "--zip",
+        ]);
+        expect(code).toBe(0);
+
+        const destZip = `${absOut}.zip`;
+        expect(await pathExists(destZip)).toBe(true);
+
+        // The zip MUST contain document.json entries. Before the fix it
+        // contained ONLY manifest.json (the double-prefix bug).
+        const names = listZip(destZip);
+        expect(names.filter((n) => n.endsWith("/document.json")).length).toBe(
+          3,
+        );
+        expect(names).toContain("manifest.json");
+        // 3 files × (meta + thumbnail + document) + manifest = 10 entries.
+        expect(names.length).toBe(10);
+      } finally {
+        logSpy.mockRestore();
+        await rm(absOut, { recursive: true, force: true });
+        await rm(`${absOut}.zip`, { force: true });
       }
     },
     E2E_TIMEOUT,
