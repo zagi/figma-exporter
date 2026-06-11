@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 
@@ -59,6 +62,36 @@ describe("runCli exit codes", () => {
     } finally {
       writeStdout.mockRestore();
       consoleLog.mockRestore();
+    }
+  });
+
+  it("returns 3 for login when stdin is not a TTY (non-interactive)", async () => {
+    // Vitest runs with process.stdin.isTTY === false (non-interactive)
+    // so this should throw AuthError with exit code 3
+    let tmpDir: string | undefined;
+    let savedXdg: string | undefined;
+    try {
+      tmpDir = await mkdtemp(join(tmpdir(), "fe-cli-login-"));
+      savedXdg = process.env.XDG_CONFIG_HOME;
+      process.env.XDG_CONFIG_HOME = tmpDir;
+      delete process.env.FIGMA_TOKEN;
+
+      const writeStderr = vi
+        .spyOn(process.stderr, "write")
+        .mockImplementation(noop);
+      try {
+        const code = await runCli(["login"]);
+        expect(code).toBe(3);
+      } finally {
+        writeStderr.mockRestore();
+      }
+    } finally {
+      if (savedXdg === undefined) {
+        delete process.env.XDG_CONFIG_HOME;
+      } else {
+        process.env.XDG_CONFIG_HOME = savedXdg;
+      }
+      if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

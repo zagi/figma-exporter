@@ -191,6 +191,27 @@ describe("atomicWriteFile", () => {
     const info = await stat(dest);
     expect(info.size).toBe(1024);
   });
+
+  it("applies mode option to the written file", async () => {
+    const dest = join(tmpDir, "secret.txt");
+    await atomicWriteFile(dest, "sensitive", { mode: 0o600 });
+    const info = await stat(dest);
+    expect(info.mode & 0o777).toBe(0o600);
+  });
+
+  it("applies mode 0644 when specified", async () => {
+    const dest = join(tmpDir, "readable.txt");
+    await atomicWriteFile(dest, "world readable", { mode: 0o644 });
+    const info = await stat(dest);
+    expect(info.mode & 0o777).toBe(0o644);
+  });
+
+  it("works without mode option (existing callers unaffected)", async () => {
+    const dest = join(tmpDir, "nomode.txt");
+    await atomicWriteFile(dest, "no mode set");
+    const content = await readFile(dest, "utf8");
+    expect(content).toBe("no mode set");
+  });
 });
 
 // ---------------------------------------------------------------------------

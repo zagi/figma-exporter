@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 /** Matches the .part-<pid>-<rand> suffix used for atomic writes. */
@@ -108,14 +108,23 @@ export async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });
 }
 
+export interface AtomicWriteOptions {
+  /** File mode (permission bits) to apply to the output file, e.g. 0o600. */
+  mode?: number;
+}
+
 /**
  * Write data to filePath atomically. Writes to a sibling .part-<pid>-<rand>
  * file in the same directory, then renames over the destination. On failure,
  * best-effort removes the tmp file before rethrowing.
+ *
+ * When `options.mode` is provided the tmp file is chmod'd to that mode before
+ * the rename so the final file has the requested permissions.
  */
 export async function atomicWriteFile(
   filePath: string,
   data: string | Uint8Array,
+  options: AtomicWriteOptions = {},
 ): Promise<void> {
   const rand = randomBytes(4).toString("hex");
   const tmp = join(
@@ -125,6 +134,9 @@ export async function atomicWriteFile(
 
   try {
     await writeFile(tmp, data);
+    if (options.mode !== undefined) {
+      await chmod(tmp, options.mode);
+    }
     await rename(tmp, filePath);
   } catch (err) {
     try {
@@ -142,6 +154,7 @@ export async function atomicWriteFile(
 export async function atomicWriteJson(
   filePath: string,
   value: unknown,
+  options: AtomicWriteOptions = {},
 ): Promise<void> {
-  await atomicWriteFile(filePath, JSON.stringify(value, null, 2));
+  await atomicWriteFile(filePath, JSON.stringify(value, null, 2), options);
 }

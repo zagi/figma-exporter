@@ -3,6 +3,8 @@ import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { Command, CommanderError } from "commander";
+import { registerLoginCommand } from "./commands/login.js";
+import { registerLogoutCommand } from "./commands/logout.js";
 import { CliError } from "./util/errors.js";
 
 const require = createRequire(import.meta.url);
@@ -26,6 +28,9 @@ export function createProgram(): Command {
         "Interactive export wizard is not implemented yet (coming in later phases).",
       );
     });
+
+  registerLoginCommand(program);
+  registerLogoutCommand(program);
 
   return program;
 }
