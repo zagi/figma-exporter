@@ -9,7 +9,7 @@
  * the others.
  */
 
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -363,6 +363,63 @@ describe("pipeline — one failing file", () => {
       expect(await exists(path.join(dir, "thumbnail.png"))).toBe(true);
       expect(await exists(path.join(dir, "meta.json"))).toBe(false);
     }
+  });
+});
+
+describe("pipeline — assets step", () => {
+  it("produces assets/images/*.png when assets is enabled", async () => {
+    const plan = buildPlan(twoFileTree(), "all", outRoot);
+    const { ctx } = await freshCtx({ assets: true });
+    const results = await runExport(plan, ctx);
+
+    for (const r of results) {
+      expect(r.artifacts.assets).toBe("done");
+    }
+
+    // The mock fills route serves IMAGE_FILL_REFS under /cdn/png/ and /cdn/raw/png/.
+    // Both should be downloaded and sniffed to .png.
+    for (const fileDir of [COMP_DIR(), TOK_DIR()]) {
+      const assetsDir = path.join(fileDir, "assets", "images");
+      expect(await exists(assetsDir)).toBe(true);
+      const files = (await readdir(assetsDir)).filter((f) =>
+        f.endsWith(".png"),
+      );
+      expect(files.length).toBeGreaterThan(0);
+    }
+
+    // imageFills endpoint was called (once per file).
+    expect(mock.hits.imageFills ?? 0).toBeGreaterThan(0);
+  });
+
+  it("treats assets as fresh on rerun with zero further imageFills calls", async () => {
+    const plan = buildPlan(twoFileTree(), "all", outRoot);
+    await runExport(plan, (await freshCtx({ assets: true })).ctx);
+
+    const fillsHits1 = mock.hits.imageFills ?? 0;
+    expect(fillsHits1).toBeGreaterThan(0);
+
+    const results = await runExport(
+      plan,
+      (await freshCtx({ assets: true })).ctx,
+    );
+    for (const r of results) {
+      expect(r.artifacts.assets).toBe("fresh");
+    }
+    // No further imageFills calls on the rerun.
+    expect(mock.hits.imageFills ?? 0).toBe(fillsHits1);
+  });
+
+  it("writes no assets dir and makes no imageFills calls when assets is disabled", async () => {
+    const plan = buildPlan(twoFileTree(), "all", outRoot);
+    const results = await runExport(
+      plan,
+      (await freshCtx({ assets: false })).ctx,
+    );
+    for (const r of results) {
+      expect(r.artifacts.assets).toBeUndefined();
+    }
+    expect(await exists(path.join(COMP_DIR(), "assets"))).toBe(false);
+    expect(mock.hits.imageFills ?? 0).toBe(0);
   });
 });
 

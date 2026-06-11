@@ -207,10 +207,24 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
     if (artifact.skipped !== undefined) return true;
     const primary = primaryArtifactPath(entry, kind, artifact);
     if (primary !== null) return pathExists(primary);
-    // No path to verify. `pdf` records its output path at markDone, so a
-    // pdf entry without one is stale (e.g. an older manifest) → not fresh.
-    // Other path-less kinds (assets/fig, pre-implementation) trust the entry.
-    return kind !== "pdf";
+    // No path to verify. Two sub-cases:
+    //
+    // `pdf` always records its output path at markDone (the sanitized filename);
+    // a pdf entry without one means an older-format manifest → treat as stale so
+    // the step re-runs and records the path properly.
+    //
+    // `assets` records path "assets/images" only when count > 0. When count === 0
+    // there is no directory on disk to verify — the manifest entry ALONE is the
+    // evidence that the fills map was empty and no work needed. Rule:
+    //   • artifact has no path AND count === 0 recorded → fresh (no-op run)
+    //   • artifact has no path AND count > 0 (or count absent) → stale
+    //   • artifact has a path → verified above via pathExists
+    // The same "entry alone suffices for count-0" rule applies to any future
+    // path-less kinds (fig, etc.) that may also have zero-output no-op cases.
+    if (kind === "pdf") return false;
+    // For assets (and any future path-less kind): fresh only if count is
+    // explicitly recorded as 0 (meaning the step ran and found nothing to do).
+    return artifact.count === 0;
   }
 
   async function beginFile(

@@ -39,6 +39,76 @@ export const PNG_1X1_BASE64 =
 /** Bytes of {@link PNG_1X1_BASE64}. */
 export const PNG_1X1_BYTES: Buffer = Buffer.from(PNG_1X1_BASE64, "base64");
 
+/**
+ * Minimal JPEG stub — just the SOI marker (FF D8) plus FF E0 app0 marker.
+ * Not a valid full JPEG, but sufficient for magic-byte sniffing tests.
+ */
+export const JPEG_STUB_BYTES: Buffer = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01,
+  0x00, 0x00, 0x01,
+]);
+
+/**
+ * Minimal GIF stub — "GIF89a" header (6 bytes) + minimal logical screen
+ * descriptor.  Not a complete GIF, but starts with "GIF8" magic bytes.
+ */
+export const GIF_STUB_BYTES: Buffer = Buffer.from([
+  0x47,
+  0x49,
+  0x46,
+  0x38,
+  0x39,
+  0x61, // GIF89a
+  0x01,
+  0x00,
+  0x01,
+  0x00,
+  0x00,
+  0x00,
+  0x00, // logical screen + global ct flag=0
+  0x2c,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x01,
+  0x00,
+  0x01,
+  0x00,
+  0x00,
+  0x02,
+  0x00,
+  0x3b, // minimal image
+]);
+
+/**
+ * Minimal WebP stub — RIFF container with WEBP marker.
+ * bytes 0-3: "RIFF", bytes 4-7: file size (LE), bytes 8-11: "WEBP".
+ * Not a valid rendered WebP, but the 12-byte magic is present.
+ */
+export const WEBP_STUB_BYTES: Buffer = Buffer.from([
+  0x52,
+  0x49,
+  0x46,
+  0x46, // "RIFF"
+  0x14,
+  0x00,
+  0x00,
+  0x00, // file size (20, little-endian) — stub only
+  0x57,
+  0x45,
+  0x42,
+  0x50, // "WEBP"
+  0x56,
+  0x50,
+  0x38,
+  0x4c, // "VP8L" chunk id (stub, not valid)
+  0x04,
+  0x00,
+  0x00,
+  0x00, // chunk size
+]);
+
 /** A minimal valid single-page PDF (612×792 empty page, 345 bytes). */
 export const PDF_ONE_PAGE_BASE64 =
   "JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvUmVzb3VyY2VzIDw8ID4+ID4+CmVuZG9iagp4cmVmCjAgNAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNCAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKMjAzCiUlRU9G";

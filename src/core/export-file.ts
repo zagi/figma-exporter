@@ -18,6 +18,7 @@
  *    meta failure must not block thumbnail or json.
  */
 
+import { runAssetsStep } from "../steps/assets.js";
 import { runDocumentStep } from "../steps/document.js";
 import { runMetaStep } from "../steps/meta.js";
 import { runPdfStep } from "../steps/pdf.js";
@@ -84,7 +85,8 @@ export const REGISTERED_KINDS: readonly ArtifactKind[] = [
   "thumbnail",
   "json",
   "pdf",
-  // assets / fig are appended here in phases 8-9.
+  "assets",
+  // fig is appended here in phase 9.
 ] as const;
 
 function buildRegistry(ctx: ExportContext): StepDef[] {
@@ -139,7 +141,32 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
         };
       },
     },
-    // assets / fig steps are appended here in phases 8-9.
+    {
+      kind: "assets",
+      enabled: ctx.opts.assets,
+      async run(c, f) {
+        const r = await runAssetsStep(c, f);
+        if ("skipped" in r) return { kind: "skipped", reason: r.skipped };
+        // Warn about individual asset failures; the artifact is still done.
+        if (r.skippedAssets > 0) {
+          c.report.warn(
+            `assets: ${r.skippedAssets} asset(s) failed to download`,
+          );
+        }
+        return {
+          kind: "done",
+          count: r.count,
+          bytes: r.bytes,
+          // Record a path for freshness only when there are actual assets
+          // (an empty run has no directory to verify on disk).
+          ...(r.count > 0 ? { path: "assets/images" } : {}),
+          ...(r.skippedAssets > 0
+            ? { note: `${r.skippedAssets} asset(s) failed` }
+            : {}),
+        };
+      },
+    },
+    // fig step is appended here in phase 9.
   ];
 }
 

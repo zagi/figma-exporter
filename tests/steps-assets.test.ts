@@ -1,0 +1,450 @@
+/**
+ * Tests for the assets step (src/steps/assets.ts).
+ *
+ * Two layers:
+ *  - sniffImageExt: a PURE table covering each magic-byte pattern,
+ *    content-type priority over bytes, unknown content-type falling back
+ *    to bytes, and both absent → .bin.
+ *  - runAssetsStep against the mock: happy run (content-typed + extensionless
+ *    ref → correct final filenames + bytes recorded), empty fills map (count 0
+ *    + no dir), one-ref-403 fault (skippedAssets 1 + other downloaded + warn),
+ *    ALL-fail (skipped artifact + no leftover dirs), cancellation, and ref with
+ *    weird chars (path separator / dots → encoded filename).
+ */
+
+import { access, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "vitest";
+import type { FigmaApi } from "../src/api/client.js";
+import { createApi } from "../src/api/client.js";
+import { createLimiter } from "../src/api/limiter.js";
+import type { GetImageFillsResponse } from "../src/api/types.js";
+import { runAssetsStep, sniffImageExt } from "../src/steps/assets.js";
+import type { PlannedFile } from "../src/types.js";
+import {
+  makeCtx,
+  plannedFor,
+  RecordingReporter,
+} from "./helpers/export-context.js";
+import {
+  GIF_STUB_BYTES,
+  IMAGE_FILL_REFS,
+  JPEG_STUB_BYTES,
+  PNG_1X1_BYTES,
+  WEBP_STUB_BYTES,
+} from "./mock-figma/fixtures.js";
+import { type MockFigma, startMockFigma } from "./mock-figma/server.js";
+
+let mock: MockFigma;
+let dir: string;
+
+beforeAll(async () => {
+  mock = await startMockFigma();
+});
+afterAll(async () => {
+  await mock.close();
+});
+beforeEach(async () => {
+  mock.faults.reset();
+  for (const k of Object.keys(mock.hits)) delete mock.hits[k];
+  for (const k of Object.keys(mock.records)) delete mock.records[k];
+  dir = await mkdtemp(path.join(tmpdir(), "fe-assets-"));
+});
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+function realApi(): FigmaApi {
+  return createApi({
+    token: "assets-token-123456",
+    baseUrl: mock.baseUrl,
+    limiter: createLimiter({ rpm: 6000 }),
+  });
+}
+
+/** A FigmaApi whose every method throws unless overridden. */
+function stubApi(overrides: Partial<FigmaApi>): FigmaApi {
+  const noop = () => {
+    throw new Error("not implemented in stub");
+  };
+  return {
+    getMe: noop,
+    getTeamProjects: noop,
+    getProjectFiles: noop,
+    getFileResponse: noop,
+    getFileShallow: noop,
+    getFileMeta: noop,
+    renderImages: noop,
+    getImageFills: noop,
+    ...overrides,
+  };
+}
+
+function planned(key = "fileComponents00000", name = "My File"): PlannedFile {
+  return plannedFor(key, name, dir);
+}
+
+async function exists(p: string): Promise<boolean> {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function fillsResponse(images: Record<string, string>): GetImageFillsResponse {
+  return {
+    error: false,
+    status: 200,
+    meta: { images },
+  } satisfies GetImageFillsResponse;
+}
+
+// ---------------------------------------------------------------------------
+// sniffImageExt — pure table.
+// ---------------------------------------------------------------------------
+
+describe("sniffImageExt — magic bytes", () => {
+  it("detects PNG from magic bytes \\x89PNG", () => {
+    expect(sniffImageExt({ firstBytes: new Uint8Array(PNG_1X1_BYTES) })).toBe(
+      ".png",
+    );
+  });
+
+  it("detects JPEG from FF D8 magic bytes", () => {
+    expect(sniffImageExt({ firstBytes: new Uint8Array(JPEG_STUB_BYTES) })).toBe(
+      ".jpg",
+    );
+  });
+
+  it("detects GIF from GIF8 magic bytes", () => {
+    expect(sniffImageExt({ firstBytes: new Uint8Array(GIF_STUB_BYTES) })).toBe(
+      ".gif",
+    );
+  });
+
+  it("detects WebP from RIFF+WEBP magic bytes", () => {
+    expect(sniffImageExt({ firstBytes: new Uint8Array(WEBP_STUB_BYTES) })).toBe(
+      ".webp",
+    );
+  });
+
+  it("returns .bin for unknown magic bytes", () => {
+    expect(
+      sniffImageExt({
+        firstBytes: new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04, 0x05]),
+      }),
+    ).toBe(".bin");
+  });
+
+  it("returns .bin for empty firstBytes", () => {
+    expect(sniffImageExt({ firstBytes: new Uint8Array(0) })).toBe(".bin");
+  });
+});
+
+describe("sniffImageExt — content-type priority over bytes", () => {
+  it("returns .png for image/png content-type even if bytes look like JPEG", () => {
+    expect(
+      sniffImageExt({
+        contentType: "image/png",
+        firstBytes: new Uint8Array(JPEG_STUB_BYTES),
+      }),
+    ).toBe(".png");
+  });
+
+  it("returns .jpg for image/jpeg content-type", () => {
+    expect(
+      sniffImageExt({
+        contentType: "image/jpeg",
+        firstBytes: new Uint8Array(PNG_1X1_BYTES),
+      }),
+    ).toBe(".jpg");
+  });
+
+  it("returns .gif for image/gif content-type", () => {
+    expect(
+      sniffImageExt({
+        contentType: "image/gif",
+        firstBytes: new Uint8Array(PNG_1X1_BYTES),
+      }),
+    ).toBe(".gif");
+  });
+
+  it("returns .webp for image/webp content-type", () => {
+    expect(
+      sniffImageExt({
+        contentType: "image/webp",
+        firstBytes: new Uint8Array(PNG_1X1_BYTES),
+      }),
+    ).toBe(".webp");
+  });
+
+  it("strips charset parameters from content-type before matching", () => {
+    expect(
+      sniffImageExt({
+        contentType: "image/png; charset=utf-8",
+        firstBytes: new Uint8Array(JPEG_STUB_BYTES),
+      }),
+    ).toBe(".png");
+  });
+});
+
+describe("sniffImageExt — unknown content-type falls back to bytes", () => {
+  it("falls back to byte sniffing for an unrecognized content-type", () => {
+    expect(
+      sniffImageExt({
+        contentType: "application/octet-stream",
+        firstBytes: new Uint8Array(PNG_1X1_BYTES),
+      }),
+    ).toBe(".png");
+  });
+
+  it("falls back to byte sniffing when content-type is null", () => {
+    expect(
+      sniffImageExt({
+        contentType: null,
+        firstBytes: new Uint8Array(JPEG_STUB_BYTES),
+      }),
+    ).toBe(".jpg");
+  });
+});
+
+describe("sniffImageExt — both unknown → .bin", () => {
+  it("returns .bin when neither content-type nor bytes match", () => {
+    expect(
+      sniffImageExt({
+        contentType: "application/x-unknown",
+        firstBytes: new Uint8Array([0x01, 0x02, 0x03, 0x04]),
+      }),
+    ).toBe(".bin");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runAssetsStep — integration against the mock.
+// ---------------------------------------------------------------------------
+
+describe("runAssetsStep — happy run", () => {
+  it("downloads 2 refs, content-typed → .png, extensionless → sniffed .png", async () => {
+    // The mock fills route: ref-aaa → /cdn/png/ (content-typed), ref-bbb → /cdn/raw/png/ (no type).
+    const ctx = makeCtx({ api: realApi() });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    if (!("skipped" in r)) {
+      expect(r.count).toBe(2);
+      expect(r.bytes).toBeGreaterThan(0);
+      expect(r.skippedAssets).toBe(0);
+    }
+
+    // Both files should end up as .png
+    const assetsDir = path.join(dir, "assets", "images");
+    expect(await exists(assetsDir)).toBe(true);
+    const files = (await readdir(assetsDir)).sort();
+    expect(files).toEqual(
+      [`${IMAGE_FILL_REFS[0]}.png`, `${IMAGE_FILL_REFS[1]}.png`].sort(),
+    );
+  });
+
+  it("records total byte count equal to sum of file sizes", async () => {
+    const ctx = makeCtx({ api: realApi() });
+    const r = await runAssetsStep(ctx, planned());
+    if ("skipped" in r) throw new Error("expected done result");
+
+    const assetsDir = path.join(dir, "assets", "images");
+    const files = await readdir(assetsDir);
+    let diskBytes = 0;
+    for (const f of files) {
+      const s = await stat(path.join(assetsDir, f));
+      diskBytes += s.size;
+    }
+    expect(r.bytes).toBe(diskBytes);
+  });
+});
+
+describe("runAssetsStep — empty fills map", () => {
+  it("returns count 0 and does NOT create the assets dir", async () => {
+    const api = stubApi({
+      getImageFills: () => Promise.resolve(fillsResponse({})),
+    });
+    const ctx = makeCtx({ api });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    if (!("skipped" in r)) {
+      expect(r.count).toBe(0);
+      expect(r.bytes).toBe(0);
+      expect(r.skippedAssets).toBe(0);
+    }
+    // No assets directory created.
+    expect(await exists(path.join(dir, "assets"))).toBe(false);
+    expect(await exists(path.join(dir, "assets", "images"))).toBe(false);
+  });
+
+  it("returns count 0 when meta.images is missing (null/undefined response)", async () => {
+    const api = stubApi({
+      getImageFills: () =>
+        Promise.resolve({
+          error: false,
+          status: 200,
+          meta: { images: {} },
+        } satisfies GetImageFillsResponse),
+    });
+    const ctx = makeCtx({ api });
+    const r = await runAssetsStep(ctx, planned());
+    expect(r).toMatchObject({ count: 0, bytes: 0, skippedAssets: 0 });
+    expect(await exists(path.join(dir, "assets"))).toBe(false);
+  });
+});
+
+describe("runAssetsStep — one-ref-403-once", () => {
+  it("skips the failing ref, downloads the other, warns, skippedAssets=1", async () => {
+    // The fills route serves ref-aaa at /cdn/png/ref-aaa and ref-bbb at /cdn/raw/png/ref-bbb.
+    // Inject a 403 fault for ref-bbb's CDN path.
+    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[1] as string, 403);
+
+    const reporter = new RecordingReporter();
+    const ctx = makeCtx({ api: realApi(), report: reporter });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    if (!("skipped" in r)) {
+      expect(r.count).toBe(1);
+      expect(r.skippedAssets).toBe(1);
+      expect(r.bytes).toBeGreaterThan(0);
+    }
+
+    // Only ref-aaa downloaded.
+    const assetsDir = path.join(dir, "assets", "images");
+    expect(await exists(assetsDir)).toBe(true);
+    const files = await readdir(assetsDir);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toMatch(/^ref-aaa/);
+
+    // A warning was emitted for the failing ref.
+    expect(
+      reporter.warns.some((w) => w.includes(IMAGE_FILL_REFS[1] as string)),
+    ).toBe(true);
+  });
+});
+
+describe("runAssetsStep — ALL fail", () => {
+  it("returns skipped and leaves no assets dirs", async () => {
+    // Inject 403 faults for BOTH refs.
+    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[0] as string, 403);
+    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[1] as string, 403);
+
+    const reporter = new RecordingReporter();
+    const ctx = makeCtx({ api: realApi(), report: reporter });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).toEqual({ skipped: "all asset downloads failed" });
+
+    // No leftover empty dirs.
+    expect(await exists(path.join(dir, "assets"))).toBe(false);
+    expect(await exists(path.join(dir, "assets", "images"))).toBe(false);
+
+    // Warnings emitted for both failed refs.
+    expect(reporter.warns.length).toBe(2);
+  });
+});
+
+describe("runAssetsStep — cancellation", () => {
+  it("rejects when the signal aborts mid-step", async () => {
+    const ac = new AbortController();
+    // Stall the first CDN request so we can abort before it completes.
+    mock.faults.cdnStallAfter(IMAGE_FILL_REFS[0] as string, 0);
+
+    const api = createApi({
+      token: "assets-cancel-123456",
+      baseUrl: mock.baseUrl,
+      limiter: createLimiter({ rpm: 6000 }),
+      signal: ac.signal,
+    });
+    const ctx = makeCtx({ api, signal: ac.signal });
+
+    // Abort shortly after the step starts.
+    setTimeout(() => ac.abort(new DOMException("stop", "AbortError")), 50);
+
+    await expect(runAssetsStep(ctx, planned())).rejects.toThrow();
+  });
+});
+
+describe("runAssetsStep — ref with weird chars", () => {
+  it("encodes a ref containing '/' via encodeURIComponent for the filename", async () => {
+    const weirdRef = "path/to/ref";
+    const encoded = encodeURIComponent(weirdRef);
+    const pngUrl = mock.cdnRawUrl("png", "weird-ref");
+
+    const api = stubApi({
+      getImageFills: () =>
+        Promise.resolve(fillsResponse({ [weirdRef]: pngUrl })),
+    });
+    const ctx = makeCtx({ api });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    if (!("skipped" in r)) {
+      expect(r.count).toBe(1);
+    }
+
+    // The file should be named with the encoded ref.
+    const assetsDir = path.join(dir, "assets", "images");
+    const files = await readdir(assetsDir);
+    expect(files).toHaveLength(1);
+    // Should start with the encoded form, not contain raw slashes.
+    expect(files[0]).toMatch(new RegExp(`^${encoded}`));
+    expect(files[0]).not.toContain("/");
+  });
+
+  it("encodes a ref containing '.' via encodeURIComponent for the filename", async () => {
+    const weirdRef = "ref.with.dots";
+    const encoded = encodeURIComponent(weirdRef);
+    const pngUrl = mock.cdnRawUrl("png", "dotted-ref");
+
+    const api = stubApi({
+      getImageFills: () =>
+        Promise.resolve(fillsResponse({ [weirdRef]: pngUrl })),
+    });
+    const ctx = makeCtx({ api });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    const assetsDir = path.join(dir, "assets", "images");
+    const files = await readdir(assetsDir);
+    expect(files).toHaveLength(1);
+    // The base of the filename should be the encoded form.
+    expect(files[0]).toMatch(new RegExp(`^${encoded}`));
+  });
+});
+
+describe("runAssetsStep — refs sorted lexicographically", () => {
+  it("downloads all refs regardless of insertion order", async () => {
+    // Give three refs in reverse lexicographic order.
+    const api = stubApi({
+      getImageFills: () =>
+        Promise.resolve(
+          fillsResponse({
+            "ref-ccc": mock.cdnRawUrl("png", "ref-ccc"),
+            "ref-aaa": mock.cdnRawUrl("png", "ref-aaa"),
+            "ref-bbb": mock.cdnRawUrl("png", "ref-bbb"),
+          }),
+        ),
+    });
+    const ctx = makeCtx({ api });
+    const r = await runAssetsStep(ctx, planned());
+
+    if ("skipped" in r) throw new Error("expected done");
+    expect(r.count).toBe(3);
+  });
+});

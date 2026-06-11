@@ -36,6 +36,8 @@ export interface DownloadOptions {
 
 export interface DownloadResult {
   bytes: number;
+  /** Content-Type header from the response (null if absent or Response-input had none). */
+  contentType: string | null;
 }
 
 /** A stall detected by the inactivity watchdog. Surfaced as a TimeoutError. */
@@ -94,6 +96,8 @@ export async function downloadToFile(
   } else {
     response = input;
   }
+
+  const contentType = response.headers.get("content-type");
 
   const contentLengthHeader = response.headers.get("content-length");
   const lengthHeaderValid =
@@ -212,7 +216,7 @@ export async function downloadToFile(
 
     // Success: move the fully-written temp file over the destination.
     await rename(tmp, destPath);
-    return { bytes };
+    return { bytes, contentType };
   } catch (err) {
     // Tear down the stream so the fd is released before unlink.
     try {

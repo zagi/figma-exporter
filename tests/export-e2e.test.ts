@@ -227,9 +227,11 @@ describe("export e2e (non-interactive --yes)", () => {
         // failures don't trip the retry/backoff path) and then fails. With a
         // generous cap, ALL files' json steps fail deterministically; meta and
         // thumbnail are isolated and still succeed. Failures → exit 1.
+        // Pass --no-assets so the asset downloads don't add to the runtime of
+        // this test (which already exhausts the client retry budget for json).
         mock.faults.cutMidBodyTimes("file", 100);
 
-        const code = await runCli(exportArgs());
+        const code = await runCli([...exportArgs(), "--no-assets"]);
         expect(code).toBe(1);
 
         // errors.log exists and records the failing step (json).

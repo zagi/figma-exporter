@@ -36,12 +36,15 @@ import {
   fileFullFixture,
   fileMetaFixture,
   fileShallowFixture,
+  GIF_STUB_BYTES,
   IMAGE_FILL_REFS,
+  JPEG_STUB_BYTES,
   meFixture,
   PDF_ONE_PAGE_BYTES,
   PNG_1X1_BYTES,
   projectFilesFixtures,
   teamProjectsFixtures,
+  WEBP_STUB_BYTES,
 } from "./fixtures.js";
 
 /** Stable route identifiers used for hit counting and fault scoping. */
@@ -121,6 +124,13 @@ export interface MockFigma {
    * and by per-part CDN faults (cdnFailOnce/corruptPdfOnce/…) keyed on the id.
    */
   cdnPdfUrl(id: string): string;
+  /**
+   * URL of a `/cdn/raw/{format}/{name}` endpoint that serves the corresponding
+   * magic-byte fixture bytes WITHOUT a Content-Type header. Supported formats:
+   * "png", "jpg", "gif", "webp". The `name` becomes a path segment and can be
+   * used as a cdnFailOnce token.
+   */
+  cdnRawUrl(format: "png" | "jpg" | "gif" | "webp", name: string): string;
   /**
    * The page WIDTH the `/cdn/pdf/` route serves for `id` (200 + stable index),
    * assigning the id's stable index if it has not been seen yet. Tests use this
@@ -438,6 +448,8 @@ export async function startMockFigma(
       return;
     }
     if (pathname.startsWith("/cdn/png/")) {
+      // Honour CDN faults (403 / stall / mid-body cut) so per-token tests work.
+      if (applyCdnFaults(pathname, req, res, PNG_1X1_BYTES)) return;
       res.writeHead(200, { "content-type": "image/png" });
       res.end(PNG_1X1_BYTES);
       return;
@@ -466,8 +478,30 @@ export async function startMockFigma(
     }
     if (pathname.startsWith("/cdn/raw/png/")) {
       // No content-type, no extension — exercises magic-byte sniffing (phase 8).
+      if (applyCdnFaults(pathname, req, res, PNG_1X1_BYTES)) return;
       res.writeHead(200);
       res.end(PNG_1X1_BYTES);
+      return;
+    }
+    if (pathname.startsWith("/cdn/raw/jpg/")) {
+      // JPEG bytes, no content-type — magic-byte sniffed to .jpg.
+      if (applyCdnFaults(pathname, req, res, JPEG_STUB_BYTES)) return;
+      res.writeHead(200);
+      res.end(JPEG_STUB_BYTES);
+      return;
+    }
+    if (pathname.startsWith("/cdn/raw/gif/")) {
+      // GIF bytes, no content-type — magic-byte sniffed to .gif.
+      if (applyCdnFaults(pathname, req, res, GIF_STUB_BYTES)) return;
+      res.writeHead(200);
+      res.end(GIF_STUB_BYTES);
+      return;
+    }
+    if (pathname.startsWith("/cdn/raw/webp/")) {
+      // WebP bytes, no content-type — magic-byte sniffed to .webp.
+      if (applyCdnFaults(pathname, req, res, WEBP_STUB_BYTES)) return;
+      res.writeHead(200);
+      res.end(WEBP_STUB_BYTES);
       return;
     }
     if (pathname.startsWith("/cdn/raw/pdf/")) {
@@ -587,9 +621,18 @@ export async function startMockFigma(
       const key = decodeURIComponent(segments[2] ?? "");
       record("imageFills", key);
       if (applyCommonFaults("imageFills", req, res)) return;
+      // Serve IMAGE_FILL_REFS with a mix of URLs:
+      //   ref-aaa → /cdn/png/ (has Content-Type: image/png)
+      //   ref-bbb → /cdn/raw/png/ (no Content-Type — exercises magic-byte sniffing)
+      // Additional refs beyond the first two also go to /cdn/raw/png/.
       const images: Record<string, string> = {};
-      for (const ref of IMAGE_FILL_REFS) {
-        images[ref] = `${cdnBaseUrl}/cdn/raw/png/${ref}`;
+      for (let i = 0; i < IMAGE_FILL_REFS.length; i++) {
+        const ref = IMAGE_FILL_REFS[i] as string;
+        if (i === 0) {
+          images[ref] = `${cdnBaseUrl}/cdn/png/${ref}`;
+        } else {
+          images[ref] = `${cdnBaseUrl}/cdn/raw/png/${ref}`;
+        }
       }
       // `satisfies` locks this dynamic (CDN-URL) body to the spec shape so a
       // schema bump is caught by tsc, exactly like the static fixtures.
@@ -716,6 +759,9 @@ export async function startMockFigma(
     },
     cdnPdfUrl(id: string): string {
       return `${baseUrl}/cdn/pdf/${encodeURIComponent(id)}.pdf`;
+    },
+    cdnRawUrl(format: "png" | "jpg" | "gif" | "webp", name: string): string {
+      return `${baseUrl}/cdn/raw/${format}/${encodeURIComponent(name)}`;
     },
     pdfWidthFor(id: string): number {
       return 200 + stablePdfIndex(id);
