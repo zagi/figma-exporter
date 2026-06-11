@@ -116,6 +116,7 @@ export async function discoverTree(
           name: f.name,
           thumbnailUrl: f.thumbnail_url ?? null,
           lastModified: f.last_modified,
+          lastModifiedSource: "listing",
           team: { id: teamId, name: teamName },
           project: { id: proj.id, name: proj.name },
         }));
@@ -143,6 +144,7 @@ export async function discoverTree(
         name: f.name,
         thumbnailUrl: f.thumbnail_url ?? null,
         lastModified: f.last_touched_at,
+        lastModifiedSource: "meta",
         team: null,
         project: null,
       });

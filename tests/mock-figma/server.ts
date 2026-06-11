@@ -61,8 +61,27 @@ export interface FaultControls {
   htmlOnce(route: RouteName): void;
   /** The next request to `route` sends half the body then destroys the socket. */
   cutMidBody(route: RouteName): void;
+  /** The next `n` requests to `route` cut mid-body (for retry-cap tests). */
+  cutMidBodyTimes(route: RouteName, n: number): void;
   /** The images route returns 400 if the request's ids include ANY of these. */
   poisonIds(ids: string[]): void;
+  /**
+   * The next CDN request whose path contains `token` returns `status` (e.g.
+   * 403/404) instead of bytes. Used to exercise the thumbnail expired-URL path.
+   */
+  cdnFailOnce(token: string, status: number): void;
+  /**
+   * The next CDN request whose path contains `token` writes `bytes` of the
+   * payload, then STALLS (keeps the socket open, sends nothing more). Drives the
+   * download inactivity watchdog. The connection is held until server close.
+   */
+  cdnStallAfter(token: string, bytes: number): void;
+  /**
+   * The next CDN request whose path contains `token` sends a truthful
+   * Content-Length header but only HALF the body, then destroys the socket —
+   * exercising the download Content-Length-mismatch path.
+   */
+  cdnCutMidBody(token: string): void;
   /** Remove all pending faults (used between tests sharing a server). */
   reset(): void;
 }
@@ -82,6 +101,12 @@ export interface MockFigma {
   /** Same buckets as `hits` but with arrival timestamps for timing assertions. */
   records: Record<string, HitRecord>;
   faults: FaultControls;
+  /**
+   * URL of a CDN endpoint that serves PNG bytes for `id`. `id` becomes part of
+   * the path so per-thumbnail faults (cdnFailOnce/cdnStallAfter/cdnCutMidBody)
+   * can target a single download by token.
+   */
+  cdnThumbUrl(id: string): string;
   close(): Promise<void>;
 }
 
@@ -95,7 +120,15 @@ interface PendingFaults {
   times500: Map<RouteName, number>;
   htmlOnce: Set<RouteName>;
   cutMidBody: Set<RouteName>;
+  /** route → remaining count of mid-body cuts (independent of the one-shot Set). */
+  cutMidBodyTimes: Map<RouteName, number>;
   poisonIds: Set<string>;
+  /** token → HTTP status to return once for a CDN path containing token. */
+  cdnFailOnce: Map<string, number>;
+  /** token → byte count to send before stalling forever, once. */
+  cdnStallAfter: Map<string, number>;
+  /** tokens whose next CDN request truncates (half body + destroy), once. */
+  cdnCutMidBody: Set<string>;
 }
 
 function emptyFaults(): PendingFaults {
@@ -104,7 +137,11 @@ function emptyFaults(): PendingFaults {
     times500: new Map(),
     htmlOnce: new Set(),
     cutMidBody: new Set(),
+    cutMidBodyTimes: new Map(),
     poisonIds: new Set(),
+    cdnFailOnce: new Map(),
+    cdnStallAfter: new Map(),
+    cdnCutMidBody: new Set(),
   };
 }
 
@@ -116,6 +153,8 @@ export async function startMockFigma(
   const hits: Record<string, number> = {};
   const records: Record<string, HitRecord> = {};
   const faults = emptyFaults();
+  /** Sockets parked open by a stall fault; destroyed on close() so it resolves. */
+  const openSockets = new Set<import("node:net").Socket>();
 
   function record(route: RouteName, key?: string): void {
     const now = Date.now();
@@ -159,9 +198,17 @@ export async function startMockFigma(
   }
 
   function takeCut(route: RouteName): boolean {
-    if (!faults.cutMidBody.has(route)) return false;
-    faults.cutMidBody.delete(route);
-    return true;
+    if (faults.cutMidBody.has(route)) {
+      faults.cutMidBody.delete(route);
+      return true;
+    }
+    const remaining = faults.cutMidBodyTimes.get(route);
+    if (remaining !== undefined && remaining > 0) {
+      if (remaining === 1) faults.cutMidBodyTimes.delete(route);
+      else faults.cutMidBodyTimes.set(route, remaining - 1);
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -193,14 +240,20 @@ export async function startMockFigma(
       return true;
     }
     if (takeCut(route)) {
-      // Send a plausible content-length but only half the body, then kill it.
+      // Flush a clean 200 + content-length so the CLIENT's header phase succeeds
+      // (getFileResponse returns a Response), then deliver only half the body and
+      // destroy the socket on the next tick so the BODY read fails. Deferring the
+      // destroy guarantees the header bytes reach the client before the reset —
+      // otherwise the header fetch itself would error and be retried, making the
+      // number of body failures nondeterministic.
       const full = JSON.stringify({ partial: true, padding: "x".repeat(200) });
       res.writeHead(200, {
         "content-type": "application/json",
         "content-length": String(Buffer.byteLength(full)),
       });
+      res.flushHeaders();
       res.write(full.slice(0, Math.floor(full.length / 2)));
-      req.socket.destroy();
+      setImmediate(() => req.socket.destroy());
       return true;
     }
     return false;
@@ -212,8 +265,94 @@ export async function startMockFigma(
   //   /cdn/pdf/<name>.pdf   → PDF with extension + content-type
   //   /cdn/raw/png/<name>   → PNG WITHOUT extension or content-type (sniff me)
   //   /cdn/raw/pdf/<name>   → PDF WITHOUT extension or content-type (sniff me)
+  //   /cdn/thumb/<id>.png   → PNG thumbnail; honours per-token CDN faults
   // -----------------------------------------------------------------------
-  function handleCdn(pathname: string, res: ServerResponse): void {
+
+  /** Pop a CDN fault keyed by a token contained in `pathname`, if any. */
+  function takeCdnFailStatus(pathname: string): number | undefined {
+    for (const [token, status] of faults.cdnFailOnce) {
+      if (pathname.includes(token)) {
+        faults.cdnFailOnce.delete(token);
+        return status;
+      }
+    }
+    return undefined;
+  }
+  function takeCdnStallBytes(pathname: string): number | undefined {
+    for (const [token, bytes] of faults.cdnStallAfter) {
+      if (pathname.includes(token)) {
+        faults.cdnStallAfter.delete(token);
+        return bytes;
+      }
+    }
+    return undefined;
+  }
+  function takeCdnCut(pathname: string): boolean {
+    for (const token of faults.cdnCutMidBody) {
+      if (pathname.includes(token)) {
+        faults.cdnCutMidBody.delete(token);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Apply CDN payload faults for a PNG byte response. Returns true if handled. */
+  function applyCdnFaults(
+    pathname: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+    payload: Buffer,
+  ): boolean {
+    const failStatus = takeCdnFailStatus(pathname);
+    if (failStatus !== undefined) {
+      sendJson(res, failStatus, { status: failStatus, err: "cdn error" });
+      return true;
+    }
+    if (takeCdnCut(pathname)) {
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "content-length": String(payload.byteLength),
+      });
+      res.flushHeaders();
+      res.write(
+        payload.subarray(0, Math.max(1, Math.floor(payload.byteLength / 2))),
+      );
+      setImmediate(() => req.socket.destroy());
+      return true;
+    }
+    const stallBytes = takeCdnStallBytes(pathname);
+    if (stallBytes !== undefined) {
+      // Claim more bytes than we send, write a prefix, then go silent. The
+      // socket is tracked so server close() can tear it down.
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "content-length": String(payload.byteLength + 1024),
+      });
+      if (stallBytes > 0) {
+        res.write(
+          payload.subarray(0, Math.min(stallBytes, payload.byteLength)),
+        );
+      }
+      openSockets.add(req.socket);
+      req.socket.once("close", () => openSockets.delete(req.socket));
+      // Deliberately never end() — the download watchdog must fire.
+      return true;
+    }
+    return false;
+  }
+
+  function handleCdn(
+    pathname: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): void {
+    if (pathname.startsWith("/cdn/thumb/")) {
+      if (applyCdnFaults(pathname, req, res, PNG_1X1_BYTES)) return;
+      res.writeHead(200, { "content-type": "image/png" });
+      res.end(PNG_1X1_BYTES);
+      return;
+    }
     if (pathname.startsWith("/cdn/png/")) {
       res.writeHead(200, { "content-type": "image/png" });
       res.end(PNG_1X1_BYTES);
@@ -249,7 +388,7 @@ export async function startMockFigma(
 
     // CDN routes do NOT require the Figma token.
     if (pathname.startsWith("/cdn/")) {
-      handleCdn(pathname, res);
+      handleCdn(pathname, req, res);
       return;
     }
 
@@ -422,8 +561,20 @@ export async function startMockFigma(
     cutMidBody(route) {
       faults.cutMidBody.add(route);
     },
+    cutMidBodyTimes(route, n) {
+      faults.cutMidBodyTimes.set(route, n);
+    },
     poisonIds(ids) {
       for (const id of ids) faults.poisonIds.add(id);
+    },
+    cdnFailOnce(token, status) {
+      faults.cdnFailOnce.set(token, status);
+    },
+    cdnStallAfter(token, bytes) {
+      faults.cdnStallAfter.set(token, bytes);
+    },
+    cdnCutMidBody(token) {
+      faults.cdnCutMidBody.add(token);
     },
     reset() {
       // Clear in place so the handler closures keep observing the same maps.
@@ -431,7 +582,14 @@ export async function startMockFigma(
       faults.times500.clear();
       faults.htmlOnce.clear();
       faults.cutMidBody.clear();
+      faults.cutMidBodyTimes.clear();
       faults.poisonIds.clear();
+      faults.cdnFailOnce.clear();
+      faults.cdnStallAfter.clear();
+      faults.cdnCutMidBody.clear();
+      // Tear down any sockets parked open by a stall fault so they don't leak.
+      for (const sock of openSockets) sock.destroy();
+      openSockets.clear();
     },
   };
 
@@ -441,7 +599,13 @@ export async function startMockFigma(
     hits,
     records,
     faults: faultControls,
+    cdnThumbUrl(id: string): string {
+      return `${baseUrl}/cdn/thumb/${encodeURIComponent(id)}.png`;
+    },
     close() {
+      // Destroy parked sockets first so server.close() can actually resolve.
+      for (const sock of openSockets) sock.destroy();
+      openSockets.clear();
       return new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });

@@ -172,6 +172,19 @@ describe("happy 2-team tree", () => {
       name: "Core Library",
     });
   });
+
+  it("team-listed files carry lastModifiedSource 'listing'", async () => {
+    const tree = await discoverTree(fastClient(), {
+      teamIds: [TEAM_IDS[0]],
+      fileKeys: [],
+    });
+    const proj1 = tree.teams[0]?.projects.find((p) => p.id === "proj-1");
+    // The project-listing `last_modified` is a DIFFERENT clock from meta's
+    // `last_touched_at`, so the source must be recorded for freshness checks.
+    expect(proj1?.files.every((f) => f.lastModifiedSource === "listing")).toBe(
+      true,
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -247,6 +260,15 @@ describe("direct file key", () => {
     expect(tree.directFiles[0]?.lastModified).toBe(
       fileMetaFixture.file.last_touched_at,
     );
+  });
+
+  it("direct files carry lastModifiedSource 'meta'", async () => {
+    const tree = await discoverTree(fastClient(), {
+      teamIds: [],
+      fileKeys: [FILE_KEYS.components],
+    });
+    // Direct refs derive lastModified from the meta clock, not the listing one.
+    expect(tree.directFiles[0]?.lastModifiedSource).toBe("meta");
   });
 
   it("uses meta.file.thumbnail_url as thumbnailUrl", async () => {

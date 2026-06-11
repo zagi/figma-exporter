@@ -108,6 +108,20 @@ export async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });
 }
 
+/**
+ * Build a sibling `.part-<pid>-<rand>` temp path for `filePath`, matching the
+ * naming convention used by {@link atomicWriteFile}. Exposed so streaming
+ * writers (e.g. the download util) produce temp files that {@link sweepPartFiles}
+ * recognizes and {@link PART_SUFFIX_PATTERN} matches.
+ */
+export function partFilePath(filePath: string): string {
+  const rand = randomBytes(4).toString("hex");
+  return join(
+    dirname(filePath),
+    `${basename(filePath)}.part-${process.pid}-${rand}`,
+  );
+}
+
 export interface AtomicWriteOptions {
   /** File mode (permission bits) to apply to the output file, e.g. 0o600. */
   mode?: number;
