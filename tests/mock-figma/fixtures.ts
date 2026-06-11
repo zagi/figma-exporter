@@ -152,6 +152,17 @@ export const meFixture = {
 
 export const TEAM_IDS = ["team-1", "team-2"] as const;
 
+/**
+ * A NUMERIC team id (valid `parseTeamRef` shape) that aliases the same projects
+ * as `team-1`. Used by the export e2e, which must drive the CLI through
+ * `--team <url>` / `parseTeamRef` (those reject the non-numeric `team-1` key).
+ * A matching team URL is exposed as {@link NUMERIC_TEAM_URL}.
+ */
+export const NUMERIC_TEAM_ID = "888888888";
+
+/** A team URL whose id is {@link NUMERIC_TEAM_ID} (what a user copies from figma.com). */
+export const NUMERIC_TEAM_URL = `https://www.figma.com/files/team/${NUMERIC_TEAM_ID}/Design-Systems`;
+
 export const teamProjectsFixtures: Record<string, GetTeamProjectsResponse> = {
   "team-1": {
     name: "Design Systems",
@@ -163,6 +174,14 @@ export const teamProjectsFixtures: Record<string, GetTeamProjectsResponse> = {
   "team-2": {
     name: "Mobile",
     projects: [{ id: "proj-3", name: "iOS App" }],
+  } satisfies GetTeamProjectsResponse,
+  // Numeric alias of team-1 for the CLI e2e (same projects, valid ref shape).
+  [NUMERIC_TEAM_ID]: {
+    name: "Design Systems",
+    projects: [
+      { id: "proj-1", name: "Core Library" },
+      { id: "proj-2", name: "Marketing Site" },
+    ],
   } satisfies GetTeamProjectsResponse,
 };
 

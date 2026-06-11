@@ -58,6 +58,19 @@ export type ArtifactKind =
   | "fig";
 
 /**
+ * All artifact kinds in canonical (export/display) order. The summary table
+ * orders its columns by this array; keep it in sync with {@link ArtifactKind}.
+ */
+export const ARTIFACT_KINDS = [
+  "meta",
+  "thumbnail",
+  "json",
+  "pdf",
+  "assets",
+  "fig",
+] as const satisfies readonly ArtifactKind[];
+
+/**
  * Outcome of one artifact step for one file:
  *  - `done`    — produced this run
  *  - `fresh`   — already up to date, skipped via the manifest

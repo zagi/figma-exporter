@@ -1,0 +1,226 @@
+/**
+ * Matrix tests for the PURE resolveRunOptions in src/commands/export.ts:
+ * flag parsing, integer clamps, invalid-ref handling (CliError 2 with hint),
+ * --yes ref requirement, --team precedence over config (no merge), and the
+ * artifact-flag → ResolvedOptions mapping.
+ */
+
+import { describe, expect, it } from "vitest";
+import { type RawFlags, resolveRunOptions } from "../src/commands/export.js";
+import type { Config } from "../src/config/config.js";
+import { CliError } from "../src/util/errors.js";
+
+const EMPTY_CONFIG: Config = { version: 1 };
+const CONFIG_WITH_TEAMS: Config = {
+  version: 1,
+  teams: [
+    { id: "111111111", name: "Saved A" },
+    { id: "222222222", name: "Saved B" },
+  ],
+};
+
+const TEAM_URL = "https://www.figma.com/files/team/333333333/Flag-Team";
+const FILE_URL = "https://www.figma.com/design/ABCdef1234567890/My-File";
+
+/** Resolve against an empty env unless a test overrides it. */
+function run(flags: RawFlags, config: Config = EMPTY_CONFIG) {
+  return resolveRunOptions(flags, config, {} as NodeJS.ProcessEnv);
+}
+
+describe("resolveRunOptions — refs & precedence", () => {
+  it("parses a --team URL to its numeric id", () => {
+    const r = run({ team: [TEAM_URL] });
+    expect(r.teamRefs).toEqual(["333333333"]);
+    expect(r.fileRefs).toEqual([]);
+  });
+
+  it("accepts a raw numeric team id and a raw file key", () => {
+    const r = run({ team: ["444444444"], file: ["ZyXwVu9876543210"] });
+    expect(r.teamRefs).toEqual(["444444444"]);
+    expect(r.fileRefs).toEqual(["ZyXwVu9876543210"]);
+  });
+
+  it("parses a --file URL to its key", () => {
+    const r = run({ file: [FILE_URL] });
+    expect(r.fileRefs).toEqual(["ABCdef1234567890"]);
+  });
+
+  it("--team flags OVERRIDE config teams (not merged)", () => {
+    const r = run({ team: [TEAM_URL] }, CONFIG_WITH_TEAMS);
+    expect(r.teamRefs).toEqual(["333333333"]);
+  });
+
+  it("falls back to config teams when no --team flag is given", () => {
+    const r = run({}, CONFIG_WITH_TEAMS);
+    expect(r.teamRefs).toEqual(["111111111", "222222222"]);
+  });
+
+  it("no team flag and no config teams → empty teamRefs (interactive will onboard)", () => {
+    const r = run({});
+    expect(r.teamRefs).toEqual([]);
+    expect(r.fileRefs).toEqual([]);
+  });
+});
+
+describe("resolveRunOptions — invalid refs", () => {
+  it("invalid team ref → CliError 2 naming the bad ref + format hint", () => {
+    try {
+      run({ team: ["not-a-team"] });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("not-a-team");
+      expect((err as CliError).message).toMatch(/figma\.com/);
+    }
+  });
+
+  it("lists every bad team ref in one error", () => {
+    try {
+      run({ team: ["bad1", "444444444", "bad2"] });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      const msg = (err as CliError).message;
+      expect(msg).toContain("bad1");
+      expect(msg).toContain("bad2");
+    }
+  });
+
+  it("invalid file ref → CliError 2", () => {
+    try {
+      run({ file: ["too-short"] });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("too-short");
+    }
+  });
+});
+
+describe("resolveRunOptions — --yes", () => {
+  it("--yes with no refs and no config → CliError 2 with guidance", () => {
+    try {
+      run({ yes: true });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("no teams configured");
+    }
+  });
+
+  it("--yes with config teams is OK and selects all", () => {
+    const r = run({ yes: true }, CONFIG_WITH_TEAMS);
+    expect(r.teamRefs).toEqual(["111111111", "222222222"]);
+    expect(r.selection).toBe("all");
+    expect(r.yes).toBe(true);
+  });
+
+  it("--yes with a --team flag is OK", () => {
+    const r = run({ yes: true, team: [TEAM_URL] });
+    expect(r.teamRefs).toEqual(["333333333"]);
+    expect(r.selection).toBe("all");
+  });
+
+  it("--yes with only a --file ref is OK", () => {
+    const r = run({ yes: true, file: [FILE_URL] });
+    expect(r.fileRefs).toEqual(["ABCdef1234567890"]);
+    expect(r.selection).toBe("all");
+  });
+
+  it("--all without --yes also selects all", () => {
+    const r = run({ all: true, team: [TEAM_URL] });
+    expect(r.selection).toBe("all");
+    expect(r.yes).toBe(false);
+  });
+
+  it("interactive (no --all/--yes) leaves selection undefined", () => {
+    const r = run({ team: [TEAM_URL] });
+    expect(r.selection).toBeUndefined();
+  });
+});
+
+describe("resolveRunOptions — concurrency & rpm clamps", () => {
+  it("defaults concurrency=2, rpm=10", () => {
+    const r = run({ team: [TEAM_URL] });
+    expect(r.opts.concurrency).toBe(2);
+    expect(r.opts.rpm).toBe(10);
+  });
+
+  it.each([
+    ["0 → clamp to 1", "0", 1],
+    ["1 → 1", "1", 1],
+    ["8 → 8", "8", 8],
+    ["99 → clamp to 8", "99", 8],
+  ])("concurrency %s", (_desc, raw, expected) => {
+    expect(run({ team: [TEAM_URL], concurrency: raw }).opts.concurrency).toBe(
+      expected,
+    );
+  });
+
+  it.each([
+    ["1 → clamp to 5", "1", 5],
+    ["5 → 5", "5", 5],
+    ["30 → 30", "30", 30],
+    ["1000 → clamp to 30", "1000", 30],
+  ])("rpm %s", (_desc, raw, expected) => {
+    expect(run({ team: [TEAM_URL], rpm: raw }).opts.rpm).toBe(expected);
+  });
+
+  it("non-numeric concurrency → CliError 2", () => {
+    try {
+      run({ team: [TEAM_URL], concurrency: "abc" });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("--concurrency");
+    }
+  });
+
+  it("non-numeric rpm → CliError 2", () => {
+    try {
+      run({ team: [TEAM_URL], rpm: "fast" });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      expect((err as CliError).exitCode).toBe(2);
+      expect((err as CliError).message).toContain("--rpm");
+    }
+  });
+});
+
+describe("resolveRunOptions — artifact flags & out", () => {
+  it("default opts: pdf+assets on, json/meta/thumbnail on, zip/fig off", () => {
+    const r = run({ team: [TEAM_URL] });
+    expect(r.opts).toMatchObject({
+      pdf: true,
+      assets: true,
+      json: true,
+      meta: true,
+      thumbnail: true,
+      zip: false,
+      fig: false,
+      force: false,
+    });
+  });
+
+  it("--no-pdf / --no-assets flip the respective flags off", () => {
+    const r = run({ team: [TEAM_URL], pdf: false, assets: false });
+    expect(r.opts.pdf).toBe(false);
+    expect(r.opts.assets).toBe(false);
+  });
+
+  it("--force sets force", () => {
+    expect(run({ team: [TEAM_URL], force: true }).opts.force).toBe(true);
+  });
+
+  it("--out sets out and marks outFromFlag", () => {
+    const r = run({ team: [TEAM_URL], out: "/tmp/custom" });
+    expect(r.opts.out).toBe("/tmp/custom");
+    expect(r.outFromFlag).toBe(true);
+  });
+
+  it("default out is ./figma-export and outFromFlag is false", () => {
+    const r = run({ team: [TEAM_URL] });
+    expect(r.opts.out).toBe("./figma-export");
+    expect(r.outFromFlag).toBe(false);
+  });
+});

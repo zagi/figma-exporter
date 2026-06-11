@@ -1,0 +1,297 @@
+/**
+ * Interactive export wizard (TTY, no `--yes`).
+ *
+ * Walks the user from "no config" to a runnable export:
+ *   intro → token (resolve, validate-if-prompted, offer save) → teams onboarding
+ *   (only when no team/file refs were supplied) → discovery → scope pick →
+ *   output dir → an echo of what will be exported.
+ *
+ * Discovery happens HERE (exactly once): the wizard returns the discovered tree
+ * and the API client it built so the command layer reuses both rather than
+ * re-walking the account.
+ *
+ * Impure boundaries (clack, the API client factory, token I/O) are injected via
+ * {@link WizardDeps} so the orchestration is explicit; the clack prompt shells
+ * themselves stay manual (covered by the e2e, not unit tests).
+ */
+
+import type { FigmaApi } from "../api/client.js";
+import { saveToken } from "../commands/login.js";
+import type { TeamRef } from "../config/config.js";
+import { loadConfig, saveConfig } from "../config/config.js";
+import { configFilePath } from "../config/paths.js";
+import { resolveToken, validateToken } from "../config/token.js";
+import { discoverTree } from "../core/discover.js";
+import { describeRefFormats, parseTeamRef } from "../core/refs.js";
+import type { DiscoveredTree } from "../types.js";
+import { CancelledError } from "../util/errors.js";
+import { promptScope } from "./select.js";
+
+/** Default output directory when the user accepts the prompt's default. */
+const DEFAULT_OUT = "./figma-export";
+
+export interface WizardDeps {
+  /** The loaded `@clack/prompts` module (injected so the command primes it). */
+  clack: typeof import("@clack/prompts");
+  /** Build an API client for a resolved token (closes over limiter + signal). */
+  createApi: (token: string) => FigmaApi;
+  /** Team refs parsed from `--team` flags (may be empty). */
+  teamRefs: string[];
+  /** File refs parsed from `--file` flags (may be empty). */
+  fileRefs: string[];
+  /** Output dir resolved from `--out` (the default sentinel if unset). */
+  out: string;
+  /** Whether `--out` was explicitly passed (suppresses the out-dir prompt). */
+  outFromFlag: boolean;
+  signal?: AbortSignal;
+}
+
+export interface WizardResult {
+  /** The API client the command should reuse for the export. */
+  api: FigmaApi;
+  /** Team ids to export (flag refs, or the ids onboarded in this run). */
+  teamRefs: string[];
+  /** File keys to export (from `--file`). */
+  fileRefs: string[];
+  /** The discovered tree (already walked — do NOT discover again). */
+  tree: DiscoveredTree;
+  /** The user's scope choice. */
+  selection: Set<string> | "all";
+  /** Final output directory. */
+  out: string;
+}
+
+/** Throw CancelledError if a clack result is the cancel symbol. */
+function assertNotCancelled<T>(
+  clack: typeof import("@clack/prompts"),
+  value: T | symbol,
+): asserts value is T {
+  if (clack.isCancel(value)) throw new CancelledError();
+}
+
+/**
+ * Resolve the token, validating + offering to save only when it was typed at
+ * the prompt (env/config tokens are trusted as-is). Returns the token string.
+ */
+async function resolveTokenInteractive(deps: WizardDeps): Promise<string> {
+  const { clack } = deps;
+
+  const resolved = await resolveToken({
+    interactive: true,
+    promptToken: () =>
+      clack.password({ message: "Paste your Figma personal access token" }),
+  });
+
+  // env/config tokens are used as-is; only a freshly typed token is validated.
+  if (resolved.source !== "prompt") {
+    return resolved.token;
+  }
+
+  const spin = clack.spinner();
+  spin.start("Validating token…");
+  try {
+    const info = await validateToken(resolved.token);
+    spin.stop(`Validated as ${info.handle}`);
+  } catch (err) {
+    spin.stop("Token validation failed");
+    throw err;
+  }
+
+  const save = await clack.confirm({
+    message: `Save token to ${configFilePath()}? (file mode 600)`,
+  });
+  assertNotCancelled(clack, save);
+  if (save) {
+    await saveToken(resolved.token);
+  } else {
+    clack.note(
+      "Token not saved. Export FIGMA_TOKEN to skip prompts next time.",
+      "not saved",
+    );
+  }
+
+  return resolved.token;
+}
+
+/**
+ * Onboard one or more teams: prompt for a team URL/id, verify access via
+ * getTeamProjects (re-prompting on 403/404), loop on "Add another team?", then
+ * offer to persist the collected teams. Returns the onboarded team ids.
+ *
+ * Only called when the user supplied no `--team`/`--file` refs.
+ */
+async function onboardTeams(
+  deps: WizardDeps,
+  api: FigmaApi,
+): Promise<string[]> {
+  const { clack } = deps;
+
+  clack.note(
+    [
+      "No teams configured yet. You'll add one (or more) now.",
+      "",
+      "To find a team URL: open figma.com, and in the left sidebar",
+      "click a team name. Copy the URL from your browser — it looks like",
+      "  https://www.figma.com/files/team/123456789/Team-Name",
+      "(a raw numeric team id works too).",
+    ].join("\n"),
+    "add a team",
+  );
+
+  const collected: TeamRef[] = [];
+
+  for (;;) {
+    const raw = await clack.text({
+      message: "Team URL or id",
+      validate: (value) => {
+        if (!value || parseTeamRef(value) === null) {
+          return `not a team URL/id — ${describeRefFormats()}`;
+        }
+        return undefined;
+      },
+    });
+    assertNotCancelled(clack, raw);
+
+    // validate() guarantees this parses.
+    const teamId = parseTeamRef(raw);
+    if (teamId === null) continue; // unreachable, but narrows the type
+
+    const spin = clack.spinner();
+    spin.start("Checking access…");
+    let teamName: string;
+    try {
+      const resp = await api.getTeamProjects(teamId);
+      teamName = resp.name;
+      spin.stop(`Access confirmed: ${teamName}`);
+    } catch (err) {
+      spin.stop("No access");
+      if (err instanceof CancelledError) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      clack.log.error(`Could not access team ${teamId}: ${reason}`);
+      // Re-prompt for this slot.
+      continue;
+    }
+
+    if (!collected.some((t) => t.id === teamId)) {
+      collected.push({ id: teamId, name: teamName });
+    }
+
+    const another = await clack.confirm({
+      message: "Add another team?",
+      initialValue: false,
+    });
+    assertNotCancelled(clack, another);
+    if (!another) break;
+  }
+
+  if (collected.length > 0) {
+    const save = await clack.confirm({
+      message: "Save these teams for future runs?",
+    });
+    assertNotCancelled(clack, save);
+    if (save) {
+      // Preserve the token (and any other fields); replace the team list.
+      const existing = await loadConfig();
+      await saveConfig({ ...existing, teams: collected });
+    }
+  }
+
+  return collected.map((t) => t.id);
+}
+
+/** Discover the tree with a spinner, then print a per-team summary + warnings. */
+async function discoverWithProgress(
+  deps: WizardDeps,
+  api: FigmaApi,
+  teamRefs: string[],
+  fileRefs: string[],
+): Promise<DiscoveredTree> {
+  const { clack } = deps;
+  const spin = clack.spinner();
+  spin.start("Discovering files…");
+  let tree: DiscoveredTree;
+  try {
+    tree = await discoverTree(api, { teamIds: teamRefs, fileKeys: fileRefs });
+    spin.stop("Discovery complete");
+  } catch (err) {
+    spin.stop("Discovery failed");
+    throw err;
+  }
+
+  for (const team of tree.teams) {
+    const projects = team.projects.length;
+    const files = team.projects.reduce((n, p) => n + p.files.length, 0);
+    clack.log.success(
+      `${team.name}: ${projects} project${projects === 1 ? "" : "s"}, ${files} file${files === 1 ? "" : "s"}`,
+    );
+  }
+  if (fileRefs.length > 0 && tree.directFiles.length > 0) {
+    clack.log.success(`Direct files: ${tree.directFiles.length}`);
+  }
+  for (const w of tree.warnings) {
+    clack.log.warn(w);
+  }
+
+  return tree;
+}
+
+/**
+ * Run the interactive wizard end to end. See the module doc for the flow.
+ * Throws CancelledError on any clack cancel; AuthError/DiscoveryError propagate
+ * from token/discovery as usual (the command maps them to exit codes).
+ */
+export async function runWizard(deps: WizardDeps): Promise<WizardResult> {
+  const { clack } = deps;
+
+  clack.intro("figma-exporter");
+
+  // 1. Token.
+  const token = await resolveTokenInteractive(deps);
+  const api = deps.createApi(token);
+
+  // 2. Teams onboarding — only when nothing was passed on the command line.
+  let teamRefs = deps.teamRefs;
+  const fileRefs = deps.fileRefs;
+  if (teamRefs.length === 0 && fileRefs.length === 0) {
+    teamRefs = await onboardTeams(deps, api);
+    if (teamRefs.length === 0) {
+      // User declined to add any team and gave no files → nothing to do.
+      throw new CancelledError();
+    }
+  }
+
+  // 3. Discovery (the single discovery for the whole run).
+  const tree = await discoverWithProgress(deps, api, teamRefs, fileRefs);
+
+  // 4. Scope.
+  const selection = await promptScope(tree);
+
+  // 5. Output dir (skipped when --out was explicit).
+  let out = deps.out;
+  if (!deps.outFromFlag) {
+    const answer = await clack.text({
+      message: "Output directory",
+      placeholder: DEFAULT_OUT,
+      defaultValue: DEFAULT_OUT,
+      initialValue: DEFAULT_OUT,
+    });
+    assertNotCancelled(clack, answer);
+    out = answer.trim() || DEFAULT_OUT;
+  }
+
+  return { api, teamRefs, fileRefs, tree, selection, out };
+}
+
+/**
+ * The echo line printed right before the export starts, reflecting the enabled
+ * artifact kinds. PURE so it can be unit-tested and reused by both paths.
+ */
+export function describeExportPlan(
+  opts: { pdf: boolean; assets: boolean },
+  out: string,
+): string {
+  const kinds = ["meta", "thumbnail", "json"];
+  if (opts.pdf) kinds.push("pdf");
+  if (opts.assets) kinds.push("assets");
+  return `Exporting: ${kinds.join(", ")} → ${out}`;
+}

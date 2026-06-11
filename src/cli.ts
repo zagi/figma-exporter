@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { Command, CommanderError } from "commander";
+import { registerExportCommand } from "./commands/export.js";
 import { registerLoginCommand } from "./commands/login.js";
 import { registerLogoutCommand } from "./commands/logout.js";
 import { CliError } from "./util/errors.js";
@@ -17,18 +18,17 @@ export function createProgram(): Command {
   program
     .name("figma-exporter")
     .description(
-      "Export Figma teams → projects → files: .fig, PDF, thumbnails, assets, JSON",
+      "Export Figma teams → projects → files: PDF, thumbnails, assets, JSON.\n" +
+        "Run with no arguments for the interactive wizard, or use flags " +
+        "(e.g. --team <url> --yes) for unattended exports.",
     )
     .version(pkg.version)
     // Override commander's default behaviour of calling process.exit() so we
     // can intercept errors and return exit codes instead.
-    .exitOverride()
-    .action(() => {
-      console.log(
-        "Interactive export wizard is not implemented yet (coming in later phases).",
-      );
-    });
+    .exitOverride();
 
+  // The default action (no subcommand) is the real export command.
+  registerExportCommand(program);
   registerLoginCommand(program);
   registerLogoutCommand(program);
 

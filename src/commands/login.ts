@@ -8,6 +8,16 @@ import { redactor } from "../util/log.js";
 
 const MAX_ATTEMPTS = 3;
 
+/**
+ * Persist `token` into the config, preserving every other field (teams, etc.).
+ * Shared by {@link performLogin} and the export wizard so the "save a validated
+ * token" path lives in exactly one place.
+ */
+export async function saveToken(token: string): Promise<void> {
+  const existing = await loadConfig();
+  await saveConfig({ ...existing, token });
+}
+
 export interface LoginDeps {
   promptToken: () => Promise<string | symbol>;
   validateFn: (token: string) => Promise<FigmaUserInfo>;
@@ -65,8 +75,7 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
       throw new CancelledError();
     }
     if (save) {
-      const existing = await loadConfig();
-      await saveConfig({ ...existing, token: envToken });
+      await saveToken(envToken);
       return {
         handle: info.handle,
         email: info.email,
@@ -126,8 +135,7 @@ export async function performLogin(deps: LoginDeps): Promise<LoginResult> {
       throw new CancelledError();
     }
     if (save) {
-      const existing = await loadConfig();
-      await saveConfig({ ...existing, token });
+      await saveToken(token);
       return {
         handle: info.handle,
         email: info.email,

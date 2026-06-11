@@ -1,0 +1,425 @@
+/**
+ * The default `export` command: the real entry point for the tool.
+ *
+ * Two paths converge on one pipeline:
+ *  - Non-interactive (`--yes` or no TTY): refs come entirely from flags/config;
+ *    a missing token is a hard AuthError(3); selection is implicitly "all".
+ *  - Interactive (TTY, no `--yes`): {@link runWizard} drives token onboarding,
+ *    team onboarding, discovery, and scope selection.
+ *
+ * {@link resolveRunOptions} is the PURE core (no I/O): it parses + validates
+ * flags against the loaded config + env and produces the {@link ResolvedOptions}
+ * plus the resolved refs and selection. The command shell wires token I/O,
+ * the limiter/API, discovery, planning, the manifest, and the export run.
+ */
+
+import type { Command } from "commander";
+import { createApi } from "../api/client.js";
+import { createLimiter } from "../api/limiter.js";
+import type { Config } from "../config/config.js";
+import { loadConfig } from "../config/config.js";
+import { resolveToken } from "../config/token.js";
+import { discoverTree } from "../core/discover.js";
+import { openManifest } from "../core/manifest.js";
+import { runExport } from "../core/pipeline.js";
+import { buildPlan } from "../core/plan.js";
+import {
+  describeRefFormats,
+  parseFileRef,
+  parseTeamRef,
+} from "../core/refs.js";
+import type {
+  ArtifactKind,
+  DiscoveredTree,
+  PlannedFile,
+  ResolvedOptions,
+} from "../types.js";
+import { pickReporter } from "../ui/progress.js";
+import { describeExportPlan, runWizard } from "../ui/wizard.js";
+import { CancelledError, CliError } from "../util/errors.js";
+
+const DEFAULT_OUT = "./figma-export";
+const DEFAULT_CONCURRENCY = 2;
+const CONCURRENCY_MIN = 1;
+const CONCURRENCY_MAX = 8;
+const DEFAULT_RPM = 10;
+const RPM_MIN = 5;
+const RPM_MAX = 30;
+
+/** Raw flag values exactly as Commander hands them back. */
+export interface RawFlags {
+  all?: boolean;
+  team?: string[];
+  file?: string[];
+  out?: string;
+  /** `--no-pdf` flips this to false; default true. */
+  pdf?: boolean;
+  /** `--no-assets` flips this to false; default true. */
+  assets?: boolean;
+  force?: boolean;
+  concurrency?: string;
+  rpm?: string;
+  yes?: boolean;
+}
+
+/** Result of resolving flags against config + env (no token, no I/O). */
+export interface ResolvedRun {
+  opts: ResolvedOptions;
+  /** Team ids to export (post-precedence: flags OR config, never merged). */
+  teamRefs: string[];
+  /** File keys to export (from `--file`). */
+  fileRefs: string[];
+  /** "all" when the run is non-interactive or `--all`; undefined → ask. */
+  selection: "all" | undefined;
+  /** Whether `--out` was explicitly supplied (suppresses the wizard prompt). */
+  outFromFlag: boolean;
+  /** Effective non-interactive flag (true under `--yes`). */
+  yes: boolean;
+}
+
+/**
+ * Parse `<n>` as an integer and clamp to `[min, max]`. A non-numeric value is a
+ * usage error (CliError 2). Empty/undefined falls back to `fallback`.
+ */
+function parseClampedInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  flag: string,
+): number {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^-?\d+$/.test(raw.trim())) {
+    throw new CliError(`${flag} must be an integer (got "${raw}")`, 2);
+  }
+  const n = Number.parseInt(raw, 10);
+  return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * Resolve a list of refs with a parser, collecting parse failures into one
+ * CliError(2) that names every bad ref and the accepted formats.
+ */
+function resolveRefs(
+  raws: string[],
+  parse: (s: string) => string | null,
+  noun: string,
+): string[] {
+  const out: string[] = [];
+  const bad: string[] = [];
+  for (const raw of raws) {
+    const parsed = parse(raw);
+    if (parsed === null) bad.push(raw);
+    else out.push(parsed);
+  }
+  if (bad.length > 0) {
+    throw new CliError(
+      `invalid ${noun} ref(s): ${bad.join(", ")} — ${describeRefFormats()}`,
+      2,
+    );
+  }
+  return out;
+}
+
+/**
+ * PURE resolution of run options from raw flags, the loaded config, and the
+ * environment. No I/O, no token resolution — those are the command's job.
+ *
+ * Precedence:
+ *  - teams: `--team` flags (parsed) OVERRIDE `config.teams` (never merged).
+ *  - files: `--file` flags (parsed).
+ *  - `--yes` implies `--all` and REQUIRES ≥1 team or file ref afterwards.
+ *  - `--no-pdf` / `--no-assets` flip the respective artifact flags off.
+ *  - concurrency/rpm are integer-parsed and clamped (non-numeric → CliError 2).
+ *
+ * `zip`/`fig` are hard-set false here — wired in phase 9/10.
+ */
+export function resolveRunOptions(
+  rawFlags: RawFlags,
+  config: Config,
+  env: NodeJS.ProcessEnv,
+): ResolvedRun {
+  void env; // token/env precedence is handled by the command, not here.
+
+  const yes = rawFlags.yes === true;
+
+  // Refs: flags take precedence over config; the two are never merged.
+  const teamFlagRefs = resolveRefs(rawFlags.team ?? [], parseTeamRef, "team");
+  const fileFlagRefs = resolveRefs(rawFlags.file ?? [], parseFileRef, "file");
+
+  const teamRefs =
+    teamFlagRefs.length > 0
+      ? teamFlagRefs
+      : (config.teams ?? []).map((t) => t.id);
+  const fileRefs = fileFlagRefs;
+
+  // Non-interactive runs must already know what to export.
+  if (yes && teamRefs.length === 0 && fileRefs.length === 0) {
+    throw new CliError(
+      "no teams configured; pass --team or run interactively first",
+      2,
+    );
+  }
+
+  const concurrency = parseClampedInt(
+    rawFlags.concurrency,
+    DEFAULT_CONCURRENCY,
+    CONCURRENCY_MIN,
+    CONCURRENCY_MAX,
+    "--concurrency",
+  );
+  const rpm = parseClampedInt(
+    rawFlags.rpm,
+    DEFAULT_RPM,
+    RPM_MIN,
+    RPM_MAX,
+    "--rpm",
+  );
+
+  const outFromFlag = rawFlags.out !== undefined;
+  const out = rawFlags.out ?? DEFAULT_OUT;
+
+  // `--all` OR `--yes` → export everything; otherwise the wizard asks.
+  const selection: "all" | undefined =
+    rawFlags.all === true || yes ? "all" : undefined;
+
+  const opts: ResolvedOptions = {
+    out,
+    zip: false, // wired in phase 10
+    fig: false, // wired in phase 9
+    pdf: rawFlags.pdf !== false,
+    assets: rawFlags.assets !== false,
+    json: true,
+    meta: true,
+    thumbnail: true,
+    force: rawFlags.force === true,
+    concurrency,
+    rpm,
+  };
+
+  return { opts, teamRefs, fileRefs, selection, outFromFlag, yes };
+}
+
+/** Count files whose every ENABLED artifact kind is already fresh. */
+async function countUnchanged(
+  plan: PlannedFile[],
+  enabledKinds: ArtifactKind[],
+  isFresh: (file: PlannedFile, kind: ArtifactKind) => Promise<boolean>,
+): Promise<number> {
+  let unchanged = 0;
+  for (const file of plan) {
+    let allFresh = true;
+    for (const kind of enabledKinds) {
+      if (!(await isFresh(file, kind))) {
+        allFresh = false;
+        break;
+      }
+    }
+    if (allFresh) unchanged += 1;
+  }
+  return unchanged;
+}
+
+/** The artifact kinds enabled by the resolved options, in canonical order. */
+function enabledKinds(opts: ResolvedOptions): ArtifactKind[] {
+  const kinds: ArtifactKind[] = [];
+  if (opts.meta) kinds.push("meta");
+  if (opts.thumbnail) kinds.push("thumbnail");
+  if (opts.json) kinds.push("json");
+  if (opts.pdf) kinds.push("pdf");
+  if (opts.assets) kinds.push("assets");
+  if (opts.fig) kinds.push("fig");
+  return kinds;
+}
+
+/**
+ * Drive planning → manifest → export and return the process exit code (1 iff
+ * any file recorded an error, else 0; empty plan → 0 after a "nothing selected"
+ * notice). Shared by both the interactive and non-interactive paths.
+ */
+async function runPipeline(args: {
+  tree: DiscoveredTree;
+  selection: Set<string> | "all";
+  opts: ResolvedOptions;
+  api: ReturnType<typeof createApi>;
+  signal: AbortSignal;
+  yes: boolean;
+  /**
+   * Message sinks. `info` is a mid-flow line (echo + resume notice); `outro` is
+   * the single terminal line (interactive → clack.outro closes the session;
+   * non-interactive → console.log).
+   */
+  notify: {
+    info: (msg: string) => void;
+    outro: (msg: string) => void;
+  };
+}): Promise<number> {
+  const { tree, selection, opts, api, signal, notify } = args;
+
+  const plan = buildPlan(tree, selection, opts.out);
+  if (plan.length === 0) {
+    notify.outro("nothing selected");
+    return 0;
+  }
+
+  notify.info(describeExportPlan(opts, opts.out));
+
+  const manifest = await openManifest(opts.out);
+
+  // Resume notice: how many files are entirely up to date already.
+  const kinds = enabledKinds(opts);
+  if (!opts.force) {
+    const unchanged = await countUnchanged(plan, kinds, (f, k) =>
+      manifest.isFresh(f, k),
+    );
+    if (unchanged > 0) {
+      notify.info(
+        `${unchanged} of ${plan.length} unchanged — skipping (use --force)`,
+      );
+    }
+  }
+
+  const reporter = await pickReporter({ yes: args.yes });
+
+  const results = await runExport(plan, {
+    api,
+    opts,
+    manifest,
+    report: reporter,
+    signal,
+  });
+
+  // reporter.done prints the summary table; the terminal outro closes the run
+  // (and, interactively, the clack session) with a one-line verdict.
+  reporter.done(results);
+  const failed = results.filter((r) => r.errors.length > 0).length;
+  notify.outro(
+    failed > 0
+      ? `Done with ${failed} failed file${failed === 1 ? "" : "s"} → ${opts.out}`
+      : `Done → ${opts.out}`,
+  );
+
+  return failed > 0 ? 1 : 0;
+}
+
+/** Register the default (export) action on the program. */
+export function registerExportCommand(program: Command): void {
+  program
+    .option("--all", "export every discoverable file without prompting")
+    .option(
+      "--team <ref...>",
+      "team URL or id to export (repeatable); overrides saved teams",
+    )
+    .option("--file <ref...>", "file URL or key to export (repeatable)")
+    .option("--out <dir>", "output directory", DEFAULT_OUT)
+    .option("--no-pdf", "skip PDF export")
+    .option("--no-assets", "skip image-asset export")
+    .option("--force", "re-export everything, ignoring the manifest")
+    .option(
+      "--concurrency <n>",
+      `files exported in parallel (${CONCURRENCY_MIN}-${CONCURRENCY_MAX})`,
+      String(DEFAULT_CONCURRENCY),
+    )
+    .option(
+      "--rpm <n>",
+      `Figma API requests per minute (${RPM_MIN}-${RPM_MAX})`,
+      String(DEFAULT_RPM),
+    )
+    .option("--yes", "non-interactive: accept defaults, export all, no prompts")
+    .action(async (rawFlags: RawFlags) => {
+      const exitCode = await runExportAction(rawFlags);
+      // Propagate a non-zero pipeline exit code through commander → runCli by
+      // throwing a CliError carrying that code (runCli returns err.exitCode).
+      // Exit 1 here means "some files failed"; the summary table + errors.log
+      // already explained what, so no extra message is printed.
+      if (exitCode !== 0) {
+        throw new CliError("some files failed to export", exitCode);
+      }
+    });
+}
+
+/**
+ * The export action body, extracted so the exit code is explicit and testable.
+ * Returns the desired process exit code; throws CliError subclasses (AuthError,
+ * DiscoveryError, CancelledError) which runCli maps to their own exit codes.
+ */
+export async function runExportAction(rawFlags: RawFlags): Promise<number> {
+  const config = await loadConfig();
+  const resolved = resolveRunOptions(rawFlags, config, process.env);
+  const { opts } = resolved;
+
+  // Single-SIGINT abort: cancel the run cooperatively (full two-signal
+  // hard-exit polish is phase 10). CancelledError → 130 via runCli.
+  const controller = new AbortController();
+  const onSigint = () => controller.abort(new CancelledError());
+  process.once("SIGINT", onSigint);
+
+  // Decide interactive vs non-interactive. Non-interactive when --yes OR no TTY.
+  const interactive = !resolved.yes && Boolean(process.stdin.isTTY);
+
+  try {
+    const limiter = createLimiter({ rpm: opts.rpm });
+    const makeApi = (token: string) =>
+      createApi({ token, limiter, signal: controller.signal });
+
+    if (interactive) {
+      const clack = await import("@clack/prompts");
+      try {
+        const wizard = await runWizard({
+          clack,
+          createApi: makeApi,
+          teamRefs: resolved.teamRefs,
+          fileRefs: resolved.fileRefs,
+          out: opts.out,
+          outFromFlag: resolved.outFromFlag,
+          signal: controller.signal,
+        });
+
+        const finalOpts: ResolvedOptions = { ...opts, out: wizard.out };
+        return await runPipeline({
+          tree: wizard.tree,
+          selection: wizard.selection,
+          opts: finalOpts,
+          api: wizard.api,
+          signal: controller.signal,
+          yes: false,
+          notify: {
+            info: (m) => clack.log.info(m),
+            outro: (m) => clack.outro(m),
+          },
+        });
+      } catch (err) {
+        // Give clack a clean cancel frame before runCli maps the exit code.
+        if (err instanceof CancelledError) clack.cancel("Cancelled.");
+        throw err;
+      }
+    }
+
+    // Non-interactive: resolve the token (missing → AuthError 3), discover once.
+    const { token } = await resolveToken({ interactive: false });
+    const api = createApi({ token, limiter, signal: controller.signal });
+    const tree = await discoverTree(api, {
+      teamIds: resolved.teamRefs,
+      fileKeys: resolved.fileRefs,
+    });
+    for (const w of tree.warnings) {
+      console.log(`warning: ${w}`);
+    }
+
+    const code = await runPipeline({
+      tree,
+      selection: resolved.selection ?? "all",
+      opts,
+      api,
+      signal: controller.signal,
+      yes: true,
+      notify: {
+        info: (m) => console.log(m),
+        outro: (m) => console.log(m),
+      },
+    });
+    return code;
+  } finally {
+    process.removeListener("SIGINT", onSigint);
+  }
+}

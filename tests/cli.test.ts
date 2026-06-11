@@ -51,18 +51,33 @@ describe("runCli exit codes", () => {
     }
   });
 
-  it("returns 0 for no args (interactive wizard placeholder)", async () => {
+  it("returns 3 for no args when non-interactive with no token", async () => {
+    // No args → the default export command. With no TTY and no token, it
+    // resolves the token non-interactively, finds none, and exits 3 (AuthError).
+    let tmpDir: string | undefined;
+    let savedXdg: string | undefined;
+    let savedToken: string | undefined;
     const writeStdout = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(noop);
-    // console.log goes through process.stdout
     const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
+      tmpDir = await mkdtemp(join(tmpdir(), "fe-cli-noargs-"));
+      savedXdg = process.env.XDG_CONFIG_HOME;
+      savedToken = process.env.FIGMA_TOKEN;
+      process.env.XDG_CONFIG_HOME = tmpDir;
+      delete process.env.FIGMA_TOKEN;
+
       const code = await runCli([]);
-      expect(code).toBe(0);
+      expect(code).toBe(3);
     } finally {
       writeStdout.mockRestore();
       consoleLog.mockRestore();
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+      if (savedToken === undefined) delete process.env.FIGMA_TOKEN;
+      else process.env.FIGMA_TOKEN = savedToken;
+      if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
     }
   });
 
