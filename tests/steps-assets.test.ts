@@ -8,11 +8,21 @@
  *  - runAssetsStep against the mock: happy run (content-typed + extensionless
  *    ref → correct final filenames + bytes recorded), empty fills map (count 0
  *    + no dir), one-ref-403 fault (skippedAssets 1 + other downloaded + warn),
- *    ALL-fail (skipped artifact + no leftover dirs), cancellation, and ref with
- *    weird chars (path separator / dots → encoded filename).
+ *    ALL-fail (skipped artifact + no leftover dirs), ALL-fail with prior content
+ *    (prior files preserved), cancellation, ref with weird chars (always
+ *    encodeURIComponent → injective filenames), and collision test (a/b vs
+ *    a%2Fb produce distinct filenames).
  */
 
-import { access, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -357,6 +367,27 @@ describe("runAssetsStep — ALL fail", () => {
     // Warnings emitted for both failed refs.
     expect(reporter.warns.length).toBe(2);
   });
+
+  it("preserves prior-run content when all CDN calls fail on a retry run", async () => {
+    // Pre-populate assets/images with a file from a prior successful run.
+    const assetsDir = path.join(dir, "assets", "images");
+    await mkdir(assetsDir, { recursive: true });
+    const priorFile = path.join(assetsDir, "x.png");
+    await writeFile(priorFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    // Inject 403 faults for BOTH refs so this run's downloads all fail.
+    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[0] as string, 403);
+    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[1] as string, 403);
+
+    const ctx = makeCtx({ api: realApi() });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).toEqual({ skipped: "all asset downloads failed" });
+
+    // The prior file must still exist — rmdir must NOT have deleted a
+    // non-empty directory.
+    expect(await exists(priorFile)).toBe(true);
+  });
 });
 
 describe("runAssetsStep — cancellation", () => {
@@ -380,10 +411,10 @@ describe("runAssetsStep — cancellation", () => {
   });
 });
 
-describe("runAssetsStep — ref with weird chars", () => {
-  it("encodes a ref containing '/' via encodeURIComponent for the filename", async () => {
+describe("runAssetsStep — ref encoding (always encodeURIComponent)", () => {
+  it("encodes a ref containing '/' — file has no raw slash in name", async () => {
     const weirdRef = "path/to/ref";
-    const encoded = encodeURIComponent(weirdRef);
+    const encoded = encodeURIComponent(weirdRef); // "path%2Fto%2Fref"
     const pngUrl = mock.cdnRawUrl("png", "weird-ref");
 
     const api = stubApi({
@@ -409,7 +440,7 @@ describe("runAssetsStep — ref with weird chars", () => {
 
   it("encodes a ref containing '.' via encodeURIComponent for the filename", async () => {
     const weirdRef = "ref.with.dots";
-    const encoded = encodeURIComponent(weirdRef);
+    const encoded = encodeURIComponent(weirdRef); // "ref.with.dots" — dots are not encoded by encodeURIComponent
     const pngUrl = mock.cdnRawUrl("png", "dotted-ref");
 
     const api = stubApi({
@@ -424,7 +455,45 @@ describe("runAssetsStep — ref with weird chars", () => {
     const files = await readdir(assetsDir);
     expect(files).toHaveLength(1);
     // The base of the filename should be the encoded form.
-    expect(files[0]).toMatch(new RegExp(`^${encoded}`));
+    expect(files[0]).toMatch(new RegExp(`^${encoded.replace(/\./g, "\\.")}`));
+  });
+
+  it("is injective: refs 'a/b' and 'a%2Fb' produce two distinct files", async () => {
+    // "a/b" encodes to "a%2Fb"; "a%2Fb" encodes to "a%252Fb" — no collision.
+    const refSlash = "a/b";
+    const refLiteral = "a%2Fb";
+    const pngUrl1 = mock.cdnRawUrl("png", "ref-slash");
+    const pngUrl2 = mock.cdnRawUrl("png", "ref-literal");
+
+    const api = stubApi({
+      getImageFills: () =>
+        Promise.resolve(
+          fillsResponse({
+            [refSlash]: pngUrl1,
+            [refLiteral]: pngUrl2,
+          }),
+        ),
+    });
+    const ctx = makeCtx({ api });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    if (!("skipped" in r)) {
+      expect(r.count).toBe(2);
+    }
+
+    // Two distinct files — no overwrite collision.
+    const assetsDir = path.join(dir, "assets", "images");
+    const files = await readdir(assetsDir);
+    expect(files).toHaveLength(2);
+
+    // The two base names (without extension) must be different.
+    const bases = files.map((f) => f.replace(/\.[^.]+$/, ""));
+    expect(new Set(bases).size).toBe(2);
+
+    // Specifically: "a/b" → "a%2Fb.*", "a%2Fb" → "a%252Fb.*"
+    expect(bases.some((b) => b === "a%2Fb")).toBe(true);
+    expect(bases.some((b) => b === "a%252Fb")).toBe(true);
   });
 });
 

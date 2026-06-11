@@ -15,7 +15,7 @@
  * tasks also check it before starting via rethrowIfCancelled.
  */
 
-import { open, rename, rm } from "node:fs/promises";
+import { open, rename, rmdir } from "node:fs/promises";
 import path from "node:path";
 import pLimit from "p-limit";
 import type { ExportContext, PlannedFile } from "../types.js";
@@ -151,12 +151,11 @@ export async function runAssetsStep(
             : new CancelledError();
         }
 
-        // Encode refs containing path separators or dots to avoid filesystem
-        // traversal issues. Only encode when the ref contains these characters.
-        const safeRef =
-          ref.includes("/") || ref.includes("\\") || ref.includes(".")
-            ? encodeURIComponent(ref)
-            : ref;
+        // Always encode refs via encodeURIComponent for filesystem safety and
+        // to guarantee injectivity (e.g. "a/b" and "a%2Fb" map to distinct
+        // filenames; hex-like refs that contain no special characters are
+        // unchanged by encodeURIComponent).
+        const safeRef = encodeURIComponent(ref);
 
         const destPath = path.join(assetsDir, safeRef);
         const url = images[ref];
@@ -192,15 +191,20 @@ export async function runAssetsStep(
     ),
   );
 
-  // 4. All refs failed → remove empty dirs and return skipped.
+  // 4. All refs failed → remove the empty husks we created (if any) and
+  // return skipped. Use non-recursive rmdir so a non-empty directory (files
+  // from a prior successful run) is silently left untouched — rmdir rejects
+  // with ENOTEMPTY on non-empty dirs, which is exactly the guard we want.
   if (count === 0 && skippedAssets > 0) {
-    // Clean up the (empty) assets/images and assets dirs we created.
-    await rm(assetsDir, { recursive: true, force: true });
-    // Remove parent assets/ dir too if it's now empty.
     try {
-      await rm(path.join(file.dir, "assets"), { recursive: true, force: true });
+      await rmdir(assetsDir);
     } catch {
-      // best-effort
+      // Non-empty (prior run content) or already gone — both are fine.
+    }
+    try {
+      await rmdir(path.join(file.dir, "assets"));
+    } catch {
+      // Non-empty or already gone — both are fine.
     }
     return { skipped: "all asset downloads failed" };
   }
