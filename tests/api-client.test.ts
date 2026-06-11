@@ -8,7 +8,7 @@ import {
   it,
   vi,
 } from "vitest";
-import { createApi } from "../src/api/client.js";
+import { createApi, parseRetryAfterMs } from "../src/api/client.js";
 import { createLimiter } from "../src/api/limiter.js";
 import { ApiError } from "../src/util/errors.js";
 import {
@@ -339,5 +339,87 @@ describe("not found", () => {
     const api = fastClient();
     await expect(api.getTeamProjects("nope")).rejects.toBeInstanceOf(ApiError);
     expect(mock.hits["teamProjects:nope"]).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parseRetryAfterMs — pure unit tests (no network).
+// ---------------------------------------------------------------------------
+describe("parseRetryAfterMs", () => {
+  it('integer seconds "7" → 7000 ms', () => {
+    expect(parseRetryAfterMs("7")).toBe(7000);
+  });
+
+  it("HTTP-date 3 s in the future → ~3000 ms (within 2000–4000 range)", () => {
+    const now = Date.now();
+    const futureDate = new Date(now + 3000).toUTCString();
+    const result = parseRetryAfterMs(futureDate, now);
+    expect(result).toBeGreaterThanOrEqual(2000);
+    expect(result).toBeLessThanOrEqual(4000);
+  });
+
+  it('garbage string "soon" → 60000 fallback', () => {
+    expect(parseRetryAfterMs("soon")).toBe(60_000);
+  });
+
+  it("null → 60000 fallback", () => {
+    expect(parseRetryAfterMs(null)).toBe(60_000);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 429 cap exhaustion — stub fetch that always returns 429 with Retry-After: 0.
+// Uses a no-op limiter so no real delays occur. Expects ApiError status 429
+// after MAX_429_REQUEUES (5) exhaustion, and on429 called exactly 6 times
+// (one per requeue, before the cap check throws).
+// ---------------------------------------------------------------------------
+describe("429 cap exhaustion", () => {
+  it("rejects with ApiError 429 after cap; on429 called exactly 6 times", async () => {
+    const always429: typeof fetch = () =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "Retry-After": "0" },
+        }),
+      );
+
+    const on429 = vi.fn();
+    const stubLimiter = {
+      acquire: async () => {},
+      on429,
+      rpm: 10,
+    };
+
+    const api = createApi({
+      token: "cap-token-123456",
+      baseUrl: mock.baseUrl,
+      limiter: stubLimiter,
+      fetchImpl: always429,
+    });
+
+    const err = await api.getMe().then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(429);
+    // requeues 1..5 each call on429, then requeues > MAX_429_REQUEUES (5) throws.
+    expect(on429).toHaveBeenCalledTimes(6);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Singleton bisect termination.
+// A single poison id must resolve to null in exactly 1 images hit (no recursion
+// into sub-chunks since the chunk is already length 1).
+// ---------------------------------------------------------------------------
+describe("singleton bisect termination", () => {
+  it("single poison id → {id: null} with exactly 1 images hit", async () => {
+    mock.faults.poisonIds(["9:9"]);
+    const map = await fastClient().renderImages(FILE_KEYS.components, ["9:9"], {
+      format: "png",
+    });
+    expect(map).toEqual({ "9:9": null });
+    expect(mock.hits.images).toBe(1);
   });
 });
