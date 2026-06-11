@@ -20,6 +20,7 @@
 
 import { runDocumentStep } from "../steps/document.js";
 import { runMetaStep } from "../steps/meta.js";
+import { runPdfStep } from "../steps/pdf.js";
 import { runThumbnailStep } from "../steps/thumbnail.js";
 import type {
   ArtifactKind,
@@ -29,11 +30,22 @@ import type {
   PlannedFile,
 } from "../types.js";
 import { CancelledError, isAbortError } from "../util/errors.js";
-import { ensureDir } from "../util/fs.js";
+import { ensureDir, sanitizeName } from "../util/fs.js";
 
 /** Outcome a step hands back: produced (with metrics) or intentionally skipped. */
 type StepOutcome =
-  | { kind: "done"; bytes?: number; count?: number; pages?: number }
+  | {
+      kind: "done";
+      bytes?: number;
+      count?: number;
+      pages?: number;
+      /** Frames the pdf step dropped (null render / corrupt part). */
+      skippedFrames?: number;
+      /** Relative primary-artifact filename (pdf), recorded for freshness. */
+      path?: string;
+      /** Free-form note (e.g. pdf merge-cap), surfaced in the manifest. */
+      note?: string;
+    }
   | { kind: "skipped"; reason: string };
 
 interface StepDef {
@@ -71,7 +83,8 @@ export const REGISTERED_KINDS: readonly ArtifactKind[] = [
   "meta",
   "thumbnail",
   "json",
-  // pdf / assets / fig are appended here in phases 7-8-9.
+  "pdf",
+  // assets / fig are appended here in phases 8-9.
 ] as const;
 
 function buildRegistry(ctx: ExportContext): StepDef[] {
@@ -103,7 +116,27 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
         return { kind: "done", bytes };
       },
     },
-    // pdf / assets / fig steps are appended here in phases 7-8-9.
+    {
+      kind: "pdf",
+      enabled: ctx.opts.pdf,
+      async run(c, f) {
+        const r = await runPdfStep(c, f);
+        if ("skipped" in r) return { kind: "skipped", reason: r.skipped };
+        return {
+          kind: "done",
+          bytes: r.bytes,
+          pages: r.pages,
+          skippedFrames: r.skippedFrames,
+          // A merged PDF has a single primary file (used for freshness); kept-
+          // unmerged parts have no single file, so we record a note instead.
+          ...(r.merged ? { path: `${sanitizeName(f.name)}.pdf` } : {}),
+          ...(r.merged
+            ? {}
+            : { note: "parts kept unmerged (exceeds merge cap)" }),
+        };
+      },
+    },
+    // assets / fig steps are appended here in phases 8-9.
   ];
 }
 
@@ -158,9 +191,25 @@ export async function exportFile(
           ...(outcome.bytes !== undefined ? { bytes: outcome.bytes } : {}),
           ...(outcome.count !== undefined ? { count: outcome.count } : {}),
           ...(outcome.pages !== undefined ? { pages: outcome.pages } : {}),
+          ...(outcome.skippedFrames !== undefined
+            ? { skippedFrames: outcome.skippedFrames }
+            : {}),
+          ...(outcome.path !== undefined ? { path: outcome.path } : {}),
+          ...(outcome.note !== undefined ? { note: outcome.note } : {}),
         });
         artifacts[step.kind] = "done";
-        ctx.report.step(file, step.kind, "done");
+        // Frames that failed to render are a soft warning, not a step failure —
+        // the artifact is still "done" (the step already warned with names).
+        if (outcome.skippedFrames !== undefined && outcome.skippedFrames > 0) {
+          ctx.report.step(
+            file,
+            step.kind,
+            "done",
+            `${outcome.skippedFrames} frame(s) skipped`,
+          );
+        } else {
+          ctx.report.step(file, step.kind, "done");
+        }
       }
     } catch (err) {
       // Cancellation aborts the whole export — never recorded as a step failure.

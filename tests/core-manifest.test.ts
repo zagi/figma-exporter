@@ -216,6 +216,64 @@ describe("beginFile — directory rename", () => {
   });
 });
 
+describe("isFresh — pdf recorded path", () => {
+  it("is fresh when the recorded relative pdf path exists on disk", async () => {
+    const m = await openManifest(outRoot);
+    const f = planned("KEY1234567890abcd", "File");
+    await mkdir(f.dir, { recursive: true });
+    await m.beginFile(f);
+    // pdf has no FIXED primary file → markDone records its filename as `path`.
+    await m.markDone(f.key, "pdf", { bytes: 10, pages: 2, path: "File.pdf" });
+    await writeFile(path.join(f.dir, "File.pdf"), "%PDF");
+    expect(await m.isFresh(f, "pdf")).toBe(true);
+  });
+
+  it("is NOT fresh when the recorded pdf path is missing on disk", async () => {
+    const m = await openManifest(outRoot);
+    const f = planned("KEY1234567890abcd", "File");
+    await mkdir(f.dir, { recursive: true });
+    await m.beginFile(f);
+    await m.markDone(f.key, "pdf", { bytes: 10, pages: 2, path: "File.pdf" });
+    // Note: File.pdf NOT written → must re-run.
+    expect(await m.isFresh(f, "pdf")).toBe(false);
+  });
+
+  it("is NOT fresh when a pdf artifact recorded no path (e.g. kept unmerged)", async () => {
+    const m = await openManifest(outRoot);
+    const f = planned("KEY1234567890abcd", "File");
+    await mkdir(f.dir, { recursive: true });
+    await m.beginFile(f);
+    // No `path` (parts kept unmerged) → nothing to verify → not fresh.
+    await m.markDone(f.key, "pdf", {
+      bytes: 99,
+      pages: 2,
+      note: "parts kept unmerged (exceeds merge cap)",
+    });
+    expect(await m.isFresh(f, "pdf")).toBe(false);
+  });
+
+  it("resolves the recorded pdf path against the dir after a rename → still fresh", async () => {
+    const m = await openManifest(outRoot);
+    const oldFile = planned("KEY1234567890abcd", "Old Name");
+    await mkdir(oldFile.dir, { recursive: true });
+    await m.beginFile(oldFile);
+    await m.markDone(oldFile.key, "pdf", {
+      bytes: 10,
+      pages: 1,
+      path: "Old Name.pdf",
+    });
+    await writeFile(path.join(oldFile.dir, "Old Name.pdf"), "%PDF");
+
+    // Same key, new dir → beginFile moves the directory (and the pdf inside it).
+    const renamed = planned("KEY1234567890abcd", "New Name");
+    const { renamedFrom } = await m.beginFile(renamed);
+    expect(renamedFrom).toBe(oldFile.dir);
+    // The recorded relative path ("Old Name.pdf") now resolves under the renamed
+    // dir, where the file moved to → still fresh, no re-render needed.
+    expect(await m.isFresh(renamed, "pdf")).toBe(true);
+  });
+});
+
 describe("openManifest — corrupt manifest", () => {
   it("quarantines an unparseable manifest and starts fresh", async () => {
     await writeFile(path.join(outRoot, "manifest.json"), "{ not json at all");

@@ -257,6 +257,70 @@ describe("pipeline — force", () => {
   });
 });
 
+describe("pipeline — pdf step", () => {
+  it("produces one {File}.pdf per file when pdf is enabled", async () => {
+    const plan = buildPlan(twoFileTree(), "all", outRoot);
+    const { ctx } = await freshCtx({ pdf: true });
+    const results = await runExport(plan, ctx);
+
+    for (const r of results) {
+      expect(r.artifacts.pdf).toBe("done");
+    }
+    // fileShallowFixture → 2 visible frames on page 1 + 1 canvas-fallback page.
+    expect(await exists(path.join(COMP_DIR(), "Components.pdf"))).toBe(true);
+    expect(await exists(path.join(TOK_DIR(), "Tokens.pdf"))).toBe(true);
+    // Parts directory cleaned up after merge.
+    expect(await exists(path.join(COMP_DIR(), "pdf-parts"))).toBe(false);
+
+    // Manifest records the pdf with its relative path for freshness.
+    const doc = await readManifest();
+    expect(doc.files[FILE_KEYS.components]?.artifacts.pdf?.path).toBe(
+      "Components.pdf",
+    );
+  });
+
+  it("treats the pdf as fresh on rerun with zero further images calls", async () => {
+    const plan = buildPlan(twoFileTree(), "all", outRoot);
+    await runExport(plan, (await freshCtx({ pdf: true })).ctx);
+
+    const imagesHits1 = mock.hits.images ?? 0;
+    expect(imagesHits1).toBeGreaterThan(0);
+
+    const results = await runExport(plan, (await freshCtx({ pdf: true })).ctx);
+    for (const r of results) {
+      expect(r.artifacts.pdf).toBe("fresh");
+    }
+    // No further render calls on the rerun.
+    expect(mock.hits.images ?? 0).toBe(imagesHits1);
+  });
+
+  it("writes no pdf and makes no images calls when pdf is disabled", async () => {
+    const plan = buildPlan(twoFileTree(), "all", outRoot);
+    const results = await runExport(plan, (await freshCtx({ pdf: false })).ctx);
+    for (const r of results) {
+      expect(r.artifacts.pdf).toBeUndefined();
+    }
+    expect(await exists(path.join(COMP_DIR(), "Components.pdf"))).toBe(false);
+    // The render endpoint was never hit (thumbnails use listing URLs here).
+    expect(mock.hits.images ?? 0).toBe(0);
+  });
+
+  it("records the pdf's relative path for freshness", async () => {
+    // The recorded-path freshness mechanism itself (incl. surviving a directory
+    // rename) is covered at the manifest level in core-manifest.test.ts; here we
+    // just confirm the pipeline records the path the manifest needs.
+    await runExport(
+      buildPlan(twoFileTree(), "all", outRoot),
+      (await freshCtx({ pdf: true })).ctx,
+    );
+    const doc = await readManifest();
+    expect(doc.files[FILE_KEYS.components]?.artifacts.pdf?.path).toBe(
+      "Components.pdf",
+    );
+    expect(doc.files[FILE_KEYS.tokens]?.artifacts.pdf?.path).toBe("Tokens.pdf");
+  });
+});
+
 describe("pipeline — one failing file", () => {
   // Slow: both files' meta steps exhaust the client retry budget with real
   // exponential backoff (~7s each, concurrent). Generous timeout.

@@ -12,6 +12,8 @@
  */
 import type {
   CanvasNode,
+  ComponentNode,
+  ComponentSetNode,
   DocumentNode,
   FrameNode,
   GetFileMetaResponse,
@@ -21,6 +23,8 @@ import type {
   GetMeResponse,
   GetProjectFilesResponse,
   GetTeamProjectsResponse,
+  SectionNode,
+  SubcanvasNode,
   User,
 } from "@figma/rest-api-spec";
 
@@ -50,7 +54,7 @@ export const PDF_ONE_PAGE_BYTES: Buffer = Buffer.from(
 // ---------------------------------------------------------------------------
 
 /** A minimal FRAME node with every required trait field populated. */
-function makeFrame(id: string, name: string, visible = true): FrameNode {
+export function makeFrame(id: string, name: string, visible = true): FrameNode {
   const frame = {
     id,
     name,
@@ -77,11 +81,55 @@ function makeFrame(id: string, name: string, visible = true): FrameNode {
   return frame;
 }
 
-/** A minimal CANVAS (page) node holding the given top-level frames. */
-function makeCanvas(
+/**
+ * A minimal COMPONENT or COMPONENT_SET node. These share `FrameTraits` with
+ * FrameNode (plus an optional `componentPropertyDefinitions` we omit), so the
+ * field set is identical to {@link makeFrame} apart from the `type` literal.
+ */
+export function makeComponentLike<T extends "COMPONENT" | "COMPONENT_SET">(
   id: string,
   name: string,
-  children: FrameNode[],
+  type: T,
+): T extends "COMPONENT" ? ComponentNode : ComponentSetNode {
+  const base = makeFrame(id, name);
+  const node = { ...base, type } as T extends "COMPONENT"
+    ? ComponentNode
+    : ComponentSetNode;
+  return node;
+}
+
+/** A minimal SECTION node (no HasFramePropertiesTrait → no clipsContent). */
+export function makeSection(
+  id: string,
+  name: string,
+  visible = true,
+): SectionNode {
+  const section = {
+    id,
+    name,
+    type: "SECTION",
+    scrollBehavior: "SCROLLS",
+    sectionContentsHidden: false,
+    // HasChildrenTrait
+    children: [],
+    // HasLayoutTrait
+    absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+    absoluteRenderBounds: { x: 0, y: 0, width: 100, height: 100 },
+    // HasGeometryTrait (MinimalFillsTrait + MinimalStrokesTrait)
+    fills: [],
+    strokes: [],
+    strokeWeight: 1,
+    strokeAlign: "INSIDE",
+    ...(visible ? {} : { visible: false }),
+  } satisfies SectionNode;
+  return section;
+}
+
+/** A minimal CANVAS (page) node holding the given top-level children. */
+export function makeCanvas(
+  id: string,
+  name: string,
+  children: SubcanvasNode[],
 ): CanvasNode {
   const canvas = {
     id,
@@ -117,6 +165,47 @@ function makeDocument(): DocumentNode {
     children: [page1, page2],
   } satisfies DocumentNode;
   return doc;
+}
+
+/** A document with ZERO pages (no CANVAS children) — the empty-file case. */
+function makeEmptyDocument(): DocumentNode {
+  const doc = {
+    id: "0:0",
+    name: "Document",
+    type: "DOCUMENT",
+    scrollBehavior: "SCROLLS",
+    children: [],
+  } satisfies DocumentNode;
+  return doc;
+}
+
+/**
+ * Wrap a list of CANVAS pages into a depth-2 `GetFileResponse`. Used by the
+ * `extractRenderables` table test to compose arbitrary page/frame trees while
+ * keeping `satisfies` typing at the spec boundary.
+ */
+export function makeShallowFile(
+  name: string,
+  pages: CanvasNode[],
+): GetFileResponse {
+  return {
+    name,
+    role: "owner",
+    lastModified: "2026-01-02T10:00:00Z",
+    editorType: "figma",
+    version: "1001",
+    document: {
+      id: "0:0",
+      name: "Document",
+      type: "DOCUMENT",
+      scrollBehavior: "SCROLLS",
+      children: pages,
+    },
+    components: {},
+    componentSets: {},
+    schemaVersion: 0,
+    styles: {},
+  } satisfies GetFileResponse;
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +358,20 @@ export const fileFullFixture = {
   // thumbnailUrl intentionally omitted on the full variant.
   version: "1001",
   document: makeDocument(),
+  components: {},
+  componentSets: {},
+  schemaVersion: 0,
+  styles: {},
+} satisfies GetFileResponse;
+
+/** A file whose document has ZERO pages — exercises the pdf zero-target skip. */
+export const fileEmptyFixture = {
+  name: "Empty File",
+  role: "owner",
+  lastModified: "2026-01-06T08:00:00Z",
+  editorType: "figma",
+  version: "1002",
+  document: makeEmptyDocument(),
   components: {},
   componentSets: {},
   schemaVersion: 0,

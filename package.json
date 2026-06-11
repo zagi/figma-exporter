@@ -33,6 +33,7 @@
   "dependencies": {
     "@clack/prompts": "^1.5.1",
     "commander": "^15.0.0",
-    "p-limit": "^7.3.0"
+    "p-limit": "^7.3.0",
+    "pdf-lib": "^1.17.1"
   }
 }

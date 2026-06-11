@@ -31,6 +31,7 @@ import type {
   GetImageFillsResponse,
   GetImagesResponse,
 } from "@figma/rest-api-spec";
+import { PDFDocument } from "pdf-lib";
 import {
   fileFullFixture,
   fileMetaFixture,
@@ -83,6 +84,12 @@ export interface FaultControls {
    * exercising the download Content-Length-mismatch path.
    */
   cdnCutMidBody(token: string): void;
+  /**
+   * The next `/cdn/pdf/` request whose path contains `token` serves GARBAGE
+   * (non-PDF) bytes once, so the pdf step's merge load() throws and counts that
+   * part as a skipped/corrupt frame. `token` is typically the encoded node id.
+   */
+  corruptPdfOnce(token: string): void;
   /** Remove all pending faults (used between tests sharing a server). */
   reset(): void;
 }
@@ -108,6 +115,18 @@ export interface MockFigma {
    * can target a single download by token.
    */
   cdnThumbUrl(id: string): string;
+  /**
+   * URL of the `/cdn/pdf/<id>.pdf` endpoint that serves a deterministic one-page
+   * PDF for `id` (width = 200 + stable index). Used by direct pdf-download tests
+   * and by per-part CDN faults (cdnFailOnce/corruptPdfOnce/…) keyed on the id.
+   */
+  cdnPdfUrl(id: string): string;
+  /**
+   * The page WIDTH the `/cdn/pdf/` route serves for `id` (200 + stable index),
+   * assigning the id's stable index if it has not been seen yet. Tests use this
+   * to assert merge ORDER from the merged document's per-page widths.
+   */
+  pdfWidthFor(id: string): number;
   close(): Promise<void>;
 }
 
@@ -130,6 +149,8 @@ interface PendingFaults {
   cdnStallAfter: Map<string, number>;
   /** tokens whose next CDN request truncates (half body + destroy), once. */
   cdnCutMidBody: Set<string>;
+  /** tokens whose next /cdn/pdf/ request serves garbage (non-PDF) bytes, once. */
+  corruptPdfOnce: Set<string>;
 }
 
 function emptyFaults(): PendingFaults {
@@ -143,6 +164,7 @@ function emptyFaults(): PendingFaults {
     cdnFailOnce: new Map(),
     cdnStallAfter: new Map(),
     cdnCutMidBody: new Set(),
+    corruptPdfOnce: new Set(),
   };
 }
 
@@ -156,6 +178,38 @@ export async function startMockFigma(
   const faults = emptyFaults();
   /** Sockets parked open by a stall fault; destroyed on close() so it resolves. */
   const openSockets = new Set<import("node:net").Socket>();
+
+  // -----------------------------------------------------------------------
+  // Deterministic per-id PDF generation (lazy + cached).
+  //   Each distinct id gets a UNIQUE one-page PDF whose page width encodes a
+  //   STABLE index (200 + index), height fixed at 100. Tests assert merge ORDER
+  //   by reading each merged page's width back via pdf-lib. The index is the
+  //   id's registration order (first-seen), so it is stable within a server.
+  // -----------------------------------------------------------------------
+  const pdfIndexById = new Map<string, number>();
+  const pdfCacheById = new Map<string, Buffer>();
+  let nextPdfIndex = 0;
+
+  /** Stable, first-seen index for an id (assigned lazily, never reused). */
+  function stablePdfIndex(id: string): number {
+    const existing = pdfIndexById.get(id);
+    if (existing !== undefined) return existing;
+    const idx = nextPdfIndex;
+    nextPdfIndex += 1;
+    pdfIndexById.set(id, idx);
+    return idx;
+  }
+
+  /** Build (once) and cache a one-page PDF whose width = 200 + stableIndex(id). */
+  async function pdfBytesFor(id: string): Promise<Buffer> {
+    const cached = pdfCacheById.get(id);
+    if (cached !== undefined) return cached;
+    const doc = await PDFDocument.create();
+    doc.addPage([200 + stablePdfIndex(id), 100]);
+    const bytes = Buffer.from(await doc.save());
+    pdfCacheById.set(id, bytes);
+    return bytes;
+  }
 
   function record(route: RouteName, key?: string): void {
     const now = Date.now();
@@ -297,13 +351,28 @@ export async function startMockFigma(
     }
     return false;
   }
+  /** True (and consumes) if a `/cdn/pdf/` request for this path should corrupt. */
+  function takeCorruptPdf(pathname: string): boolean {
+    for (const token of faults.corruptPdfOnce) {
+      if (pathname.includes(token)) {
+        faults.corruptPdfOnce.delete(token);
+        return true;
+      }
+    }
+    return false;
+  }
 
-  /** Apply CDN payload faults for a PNG byte response. Returns true if handled. */
+  /**
+   * Apply CDN payload faults (403 / mid-body cut / stall) for a byte response.
+   * `contentType` defaults to PNG so existing PNG callers are unchanged; the PDF
+   * route passes `application/pdf`. Returns true if the request was handled.
+   */
   function applyCdnFaults(
     pathname: string,
     req: IncomingMessage,
     res: ServerResponse,
     payload: Buffer,
+    contentType = "image/png",
   ): boolean {
     const failStatus = takeCdnFailStatus(pathname);
     if (failStatus !== undefined) {
@@ -312,7 +381,7 @@ export async function startMockFigma(
     }
     if (takeCdnCut(pathname)) {
       res.writeHead(200, {
-        "content-type": "image/png",
+        "content-type": contentType,
         "content-length": String(payload.byteLength),
       });
       res.flushHeaders();
@@ -327,7 +396,7 @@ export async function startMockFigma(
       // Claim more bytes than we send, write a prefix, then go silent. The
       // socket is tracked so server close() can tear it down.
       res.writeHead(200, {
-        "content-type": "image/png",
+        "content-type": contentType,
         "content-length": String(payload.byteLength + 1024),
       });
       if (stallBytes > 0) {
@@ -343,11 +412,11 @@ export async function startMockFigma(
     return false;
   }
 
-  function handleCdn(
+  async function handleCdn(
     pathname: string,
     req: IncomingMessage,
     res: ServerResponse,
-  ): void {
+  ): Promise<void> {
     if (pathname.startsWith("/cdn/thumb/")) {
       if (applyCdnFaults(pathname, req, res, PNG_1X1_BYTES)) return;
       res.writeHead(200, { "content-type": "image/png" });
@@ -374,8 +443,25 @@ export async function startMockFigma(
       return;
     }
     if (pathname.startsWith("/cdn/pdf/")) {
+      // Recover the node id from the path (`/cdn/pdf/<encoded-id>.pdf`) so the
+      // per-id PDF (and its stable width) is deterministic regardless of which
+      // chunk requested it.
+      const tail = pathname.slice("/cdn/pdf/".length).replace(/\.pdf$/, "");
+      const id = decodeURIComponent(tail);
+      // Corrupt fault: serve garbage with NO valid PDF header so the merge's
+      // PDFDocument.load() throws for this part (pdf-lib's parser is lenient and
+      // accepts a leading "%PDF", so the garbage must not start with one).
+      if (takeCorruptPdf(pathname)) {
+        res.writeHead(200, { "content-type": "application/pdf" });
+        res.end(Buffer.from("not a pdf at all \x00\x01\x02\x03 garbage bytes"));
+        return;
+      }
+      const payload = await pdfBytesFor(id);
+      // Honour the shared CDN faults (403 / stall / mid-body cut) on PDF bytes.
+      if (applyCdnFaults(pathname, req, res, payload, "application/pdf"))
+        return;
       res.writeHead(200, { "content-type": "application/pdf" });
-      res.end(PDF_ONE_PAGE_BYTES);
+      res.end(payload);
       return;
     }
     if (pathname.startsWith("/cdn/raw/png/")) {
@@ -401,9 +487,16 @@ export async function startMockFigma(
     const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
     const pathname = url.pathname;
 
-    // CDN routes do NOT require the Figma token.
+    // CDN routes do NOT require the Figma token. handleCdn is async (PDF bytes
+    // are generated lazily); guard against an unhandled rejection.
     if (pathname.startsWith("/cdn/")) {
-      handleCdn(pathname, req, res);
+      handleCdn(pathname, req, res).catch(() => {
+        if (!res.headersSent) {
+          sendJson(res, 500, { status: 500, err: "cdn generation failed" });
+        } else {
+          res.destroy();
+        }
+      });
       return;
     }
 
@@ -591,6 +684,9 @@ export async function startMockFigma(
     cdnCutMidBody(token) {
       faults.cdnCutMidBody.add(token);
     },
+    corruptPdfOnce(token) {
+      faults.corruptPdfOnce.add(token);
+    },
     reset() {
       // Clear in place so the handler closures keep observing the same maps.
       faults.once429.clear();
@@ -602,6 +698,7 @@ export async function startMockFigma(
       faults.cdnFailOnce.clear();
       faults.cdnStallAfter.clear();
       faults.cdnCutMidBody.clear();
+      faults.corruptPdfOnce.clear();
       // Tear down any sockets parked open by a stall fault so they don't leak.
       for (const sock of openSockets) sock.destroy();
       openSockets.clear();
@@ -616,6 +713,12 @@ export async function startMockFigma(
     faults: faultControls,
     cdnThumbUrl(id: string): string {
       return `${baseUrl}/cdn/thumb/${encodeURIComponent(id)}.png`;
+    },
+    cdnPdfUrl(id: string): string {
+      return `${baseUrl}/cdn/pdf/${encodeURIComponent(id)}.pdf`;
+    },
+    pdfWidthFor(id: string): number {
+      return 200 + stablePdfIndex(id);
     },
     close() {
       // Destroy parked sockets first so server.close() can actually resolve.

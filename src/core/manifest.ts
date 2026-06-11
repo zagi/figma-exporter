@@ -23,6 +23,7 @@ import { access, readdir, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import type {
   ArtifactKind,
+  ManifestArtifactEntry,
   ManifestDoc,
   ManifestFileEntry,
   ManifestStore,
@@ -37,10 +38,13 @@ const MANIFEST_VERSION = 1 as const;
 /**
  * The primary on-disk artifact for each kind, relative to a file's `dir`.
  * `isFresh` checks this path exists (unless the manifest entry is a skip).
- * `pdf`/`assets`/`fig` land in later phases and have no single deterministic
- * primary file (a directory of pages, an assets tree, a .fig blob), so they map
- * to `null` here and rely solely on the manifest entry for freshness for now;
- * the map is structured so those phases can refine it.
+ *
+ * `pdf` has no FIXED primary file (its name derives from the sanitized file
+ * name), so it maps to `null` here and instead records its output filename as
+ * the artifact's `path` at markDone time; `isFresh` resolves that recorded path.
+ * `assets`/`fig` land in later phases (a tree / a .fig blob) and still rely on
+ * the manifest entry for freshness for now; the map is structured so those
+ * phases can refine it.
  */
 const PRIMARY_ARTIFACT_FILE: Record<ArtifactKind, string | null> = {
   meta: "meta.json",
@@ -51,14 +55,28 @@ const PRIMARY_ARTIFACT_FILE: Record<ArtifactKind, string | null> = {
   fig: null,
 };
 
-/** Resolve the absolute primary-artifact path for a kind, or null if none. */
+/**
+ * Resolve the absolute primary-artifact path for a kind, or null if there is
+ * none to check.
+ *
+ * Two sources, in order:
+ *  1. A fixed per-kind filename ({@link PRIMARY_ARTIFACT_FILE}), e.g. meta.json.
+ *  2. A per-artifact recorded RELATIVE `path` (kinds with no fixed primary file,
+ *     e.g. `pdf` stores `{sanitized}.pdf` at markDone time).
+ *
+ * Returns null only when neither is available — `isFresh` then treats the
+ * artifact as not-fresh (for a kind that needs an on-disk file but recorded no
+ * path), or as fresh when the kind genuinely has no primary file.
+ */
 function primaryArtifactPath(
   entry: ManifestFileEntry,
   kind: ArtifactKind,
+  artifact: ManifestArtifactEntry,
 ): string | null {
-  const rel = PRIMARY_ARTIFACT_FILE[kind];
-  if (rel === null) return null;
-  return path.join(entry.dir, rel);
+  const fixed = PRIMARY_ARTIFACT_FILE[kind];
+  if (fixed !== null) return path.join(entry.dir, fixed);
+  if (artifact.path !== undefined) return path.join(entry.dir, artifact.path);
+  return null;
 }
 
 async function pathExists(p: string): Promise<boolean> {
@@ -187,9 +205,12 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
     if (!artifact) return false;
     // A recorded skip counts as fresh (we deliberately produced nothing).
     if (artifact.skipped !== undefined) return true;
-    const primary = primaryArtifactPath(entry, kind);
-    if (primary === null) return true;
-    return pathExists(primary);
+    const primary = primaryArtifactPath(entry, kind, artifact);
+    if (primary !== null) return pathExists(primary);
+    // No path to verify. `pdf` records its output path at markDone, so a
+    // pdf entry without one is stale (e.g. an older manifest) → not fresh.
+    // Other path-less kinds (assets/fig, pre-implementation) trust the entry.
+    return kind !== "pdf";
   }
 
   async function beginFile(
@@ -270,6 +291,11 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
       ...(info?.bytes !== undefined ? { bytes: info.bytes } : {}),
       ...(info?.count !== undefined ? { count: info.count } : {}),
       ...(info?.pages !== undefined ? { pages: info.pages } : {}),
+      ...(info?.skippedFrames !== undefined
+        ? { skippedFrames: info.skippedFrames }
+        : {}),
+      ...(info?.path !== undefined ? { path: info.path } : {}),
+      ...(info?.note !== undefined ? { note: info.note } : {}),
     };
     await save();
   }

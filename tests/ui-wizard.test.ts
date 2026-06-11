@@ -10,16 +10,18 @@ import type { WizardDeps } from "../src/ui/wizard.js";
 import { describeExportPlan, onboardTeams } from "../src/ui/wizard.js";
 
 describe("describeExportPlan", () => {
-  it("lists only REGISTERED_KINDS that are enabled — default (pdf+assets on)", () => {
-    // REGISTERED_KINDS is currently ["meta", "thumbnail", "json"].
-    // pdf and assets are NOT in REGISTERED_KINDS yet (phases 7-8), so they
-    // should NOT appear in the echo even when opts.pdf/opts.assets are true.
+  it("lists only REGISTERED_KINDS that are enabled — default (pdf on)", () => {
+    // REGISTERED_KINDS is ["meta", "thumbnail", "json", "pdf"] as of phase 7.
+    // `assets` is NOT registered yet (phase 8), so it must NOT appear even when
+    // opts.assets is true; pdf (registered + enabled) does appear.
     const result = describeExportPlan(
       { pdf: true, assets: true, meta: true, thumbnail: true, json: true },
       "./out",
     );
     const registeredStr = REGISTERED_KINDS.join(", ");
     expect(result).toBe(`Exporting: ${registeredStr} → ./out`);
+    expect(result).toContain("pdf");
+    expect(result).not.toContain("assets");
   });
 
   it("excludes a REGISTERED_KIND when its opt is false", () => {

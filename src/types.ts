@@ -146,6 +146,15 @@ export interface ManifestArtifactEntry {
   bytes?: number;
   count?: number;
   pages?: number;
+  /** Frames the pdf step rendered-then-dropped (null URL / corrupt part). */
+  skippedFrames?: number;
+  /**
+   * RELATIVE filename of the primary artifact (e.g. `{sanitized}.pdf`), when
+   * the kind has no fixed primary path. `isFresh` checks this exists on disk.
+   */
+  path?: string;
+  /** Free-form note (e.g. pdf "parts kept unmerged (exceeds merge cap)"). */
+  note?: string;
   /** Present iff the step was intentionally skipped; carries the reason. */
   skipped?: string;
 }
@@ -170,6 +179,12 @@ export interface MarkDoneInfo {
   bytes?: number;
   count?: number;
   pages?: number;
+  /** Frames the pdf step rendered-then-dropped (null URL / corrupt part). */
+  skippedFrames?: number;
+  /** RELATIVE primary-artifact filename, for kinds with no fixed path (pdf). */
+  path?: string;
+  /** Free-form note recorded alongside the artifact (e.g. pdf merge-cap). */
+  note?: string;
 }
 
 /**
