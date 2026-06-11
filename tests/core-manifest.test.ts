@@ -411,6 +411,62 @@ describe("beginFile — traversal-guard regression", () => {
   });
 });
 
+describe("isFresh — assets kind: partial-fail (skippedAssets > 0) is stale", () => {
+  it("assets artifact with skippedAssets > 0 → NOT fresh even with count > 0", async () => {
+    const m = await openManifest(outRoot);
+    const f = planned("KEY1234567890abcd", "File");
+    await mkdir(f.dir, { recursive: true });
+    await m.beginFile(f);
+    // Record a partial-success: some assets downloaded, some failed.
+    await m.markDone(f.key, "assets", {
+      count: 1,
+      bytes: 100,
+      path: "assets/images",
+      skippedAssets: 1,
+    });
+    // Even though path exists on disk: skippedAssets > 0 must return false.
+    await mkdir(path.join(f.dir, "assets", "images"), { recursive: true });
+    expect(await m.isFresh(f, "assets")).toBe(false);
+  });
+
+  it("assets artifact with skippedAssets=0 and path on disk → fresh", async () => {
+    const m = await openManifest(outRoot);
+    const f = planned("KEY1234567890abcd", "File");
+    await mkdir(f.dir, { recursive: true });
+    await m.beginFile(f);
+    await m.markDone(f.key, "assets", {
+      count: 2,
+      bytes: 200,
+      path: "assets/images",
+      skippedAssets: 0,
+    });
+    await mkdir(path.join(f.dir, "assets", "images"), { recursive: true });
+    expect(await m.isFresh(f, "assets")).toBe(true);
+  });
+
+  it("assets artifact with count=0 and no skippedAssets → fresh (no-op run)", async () => {
+    const m = await openManifest(outRoot);
+    const f = planned("KEY1234567890abcd", "File");
+    await mkdir(f.dir, { recursive: true });
+    await m.beginFile(f);
+    await m.markDone(f.key, "assets", { count: 0, bytes: 0 });
+    expect(await m.isFresh(f, "assets")).toBe(true);
+  });
+});
+
+describe("isFresh — count-0 fresh rule scoped to assets (not other path-less kinds)", () => {
+  it("fig artifact with no path is NOT fresh (count-0 rule does not apply to fig)", async () => {
+    const m = await openManifest(outRoot);
+    const f = planned("KEY1234567890abcd", "File");
+    await mkdir(f.dir, { recursive: true });
+    await m.beginFile(f);
+    // Simulate a future `fig` artifact recorded with count=0 but no path.
+    await m.markDone(f.key, "fig", { count: 0, bytes: 0 });
+    // `fig` is a path-less kind without the assets count-0 rule → stale.
+    expect(await m.isFresh(f, "fig")).toBe(false);
+  });
+});
+
 describe("sweepPartFiles", () => {
   it("removes only .part-* files, recursively, and returns the count", async () => {
     const sub = path.join(outRoot, "a", "b");

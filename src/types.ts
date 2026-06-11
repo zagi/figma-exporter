@@ -163,6 +163,11 @@ export interface ManifestArtifactEntry {
   note?: string;
   /** Present iff the step was intentionally skipped; carries the reason. */
   skipped?: string;
+  /**
+   * Number of per-ref download failures tolerated in a partial-success assets
+   * run. When > 0, isFresh returns false so gaps are refilled on the next run.
+   */
+  skippedAssets?: number;
 }
 
 /** One file's entry in the manifest. */
@@ -191,6 +196,11 @@ export interface MarkDoneInfo {
   path?: string;
   /** Free-form note recorded alongside the artifact (e.g. pdf merge-cap). */
   note?: string;
+  /**
+   * Number of per-ref download failures tolerated in a partial assets run.
+   * When > 0, the artifact is treated as stale on the next run so gaps refill.
+   */
+  skippedAssets?: number;
 }
 
 /**

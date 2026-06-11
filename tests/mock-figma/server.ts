@@ -76,6 +76,11 @@ export interface FaultControls {
    */
   cdnFailOnce(token: string, status: number): void;
   /**
+   * The next `n` CDN requests whose path contains `token` return `status`.
+   * Useful to exhaust a per-ref retry (n=2 means first attempt + retry both fail).
+   */
+  cdnFailTimes(token: string, status: number, n: number): void;
+  /**
    * The next CDN request whose path contains `token` writes `bytes` of the
    * payload, then STALLS (keeps the socket open, sends nothing more). Drives the
    * download inactivity watchdog. The connection is held until server close.
@@ -132,6 +137,11 @@ export interface MockFigma {
    */
   cdnRawUrl(format: "png" | "jpg" | "gif" | "webp", name: string): string;
   /**
+   * URL of a `/cdn/raw/bin/{name}` endpoint that serves unknown bytes
+   * WITHOUT a Content-Type header, so sniffImageExt falls back to `.bin`.
+   */
+  cdnBinUrl(name: string): string;
+  /**
    * The page WIDTH the `/cdn/pdf/` route serves for `id` (200 + stable index),
    * assigning the id's stable index if it has not been seen yet. Tests use this
    * to assert merge ORDER from the merged document's per-page widths.
@@ -155,6 +165,8 @@ interface PendingFaults {
   poisonIds: Set<string>;
   /** token → HTTP status to return once for a CDN path containing token. */
   cdnFailOnce: Map<string, number>;
+  /** token → [status, remainingCount] for multi-fault CDN failures. */
+  cdnFailTimes: Map<string, [number, number]>;
   /** token → byte count to send before stalling forever, once. */
   cdnStallAfter: Map<string, number>;
   /** tokens whose next CDN request truncates (half body + destroy), once. */
@@ -172,6 +184,7 @@ function emptyFaults(): PendingFaults {
     cutMidBodyTimes: new Map(),
     poisonIds: new Set(),
     cdnFailOnce: new Map(),
+    cdnFailTimes: new Map(),
     cdnStallAfter: new Map(),
     cdnCutMidBody: new Set(),
     corruptPdfOnce: new Set(),
@@ -335,9 +348,21 @@ export async function startMockFigma(
 
   /** Pop a CDN fault keyed by a token contained in `pathname`, if any. */
   function takeCdnFailStatus(pathname: string): number | undefined {
+    // Check one-shot faults first.
     for (const [token, status] of faults.cdnFailOnce) {
       if (pathname.includes(token)) {
         faults.cdnFailOnce.delete(token);
+        return status;
+      }
+    }
+    // Check counted faults (cdnFailTimes).
+    for (const [token, [status, remaining]] of faults.cdnFailTimes) {
+      if (pathname.includes(token)) {
+        if (remaining <= 1) {
+          faults.cdnFailTimes.delete(token);
+        } else {
+          faults.cdnFailTimes.set(token, [status, remaining - 1]);
+        }
         return status;
       }
     }
@@ -507,6 +532,14 @@ export async function startMockFigma(
     if (pathname.startsWith("/cdn/raw/pdf/")) {
       res.writeHead(200);
       res.end(PDF_ONE_PAGE_BYTES);
+      return;
+    }
+    if (pathname.startsWith("/cdn/raw/bin/")) {
+      // No content-type, unknown magic bytes → sniff falls back to .bin.
+      const binBytes = Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05]);
+      if (applyCdnFaults(pathname, req, res, binBytes)) return;
+      res.writeHead(200);
+      res.end(binBytes);
       return;
     }
     sendJson(res, 404, { err: "not found" });
@@ -721,6 +754,9 @@ export async function startMockFigma(
     cdnFailOnce(token, status) {
       faults.cdnFailOnce.set(token, status);
     },
+    cdnFailTimes(token, status, n) {
+      faults.cdnFailTimes.set(token, [status, n]);
+    },
     cdnStallAfter(token, bytes) {
       faults.cdnStallAfter.set(token, bytes);
     },
@@ -739,6 +775,7 @@ export async function startMockFigma(
       faults.cutMidBodyTimes.clear();
       faults.poisonIds.clear();
       faults.cdnFailOnce.clear();
+      faults.cdnFailTimes.clear();
       faults.cdnStallAfter.clear();
       faults.cdnCutMidBody.clear();
       faults.corruptPdfOnce.clear();
@@ -762,6 +799,9 @@ export async function startMockFigma(
     },
     cdnRawUrl(format: "png" | "jpg" | "gif" | "webp", name: string): string {
       return `${baseUrl}/cdn/raw/${format}/${encodeURIComponent(name)}`;
+    },
+    cdnBinUrl(name: string): string {
+      return `${baseUrl}/cdn/raw/bin/${encodeURIComponent(name)}`;
     },
     pdfWidthFor(id: string): number {
       return 200 + stablePdfIndex(id);

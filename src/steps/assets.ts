@@ -10,9 +10,10 @@
  * Per-ref failures are tolerated (skippedAssets++ + warn) unless ALL refs fail,
  * in which case the empty dirs are removed and the step returns `{ skipped }`.
  *
- * Concurrency: p-limit(4) so at most 4 CDN fetches run in parallel.
- * Cancellation: the abort signal is threaded through each download; p-limit
- * tasks also check it before starting via rethrowIfCancelled.
+ * Concurrency: `cdnPool` (p-limit 4) is process-global — shared across all
+ * concurrent files — so at most 4 CDN fetches run in parallel plan-wide (S3
+ * pool 4). Cancellation: the abort signal is threaded through each download;
+ * p-limit tasks also check it before starting via rethrowIfCancelled.
  */
 
 import { open, rename, rmdir } from "node:fs/promises";
@@ -21,7 +22,13 @@ import pLimit from "p-limit";
 import type { ExportContext, PlannedFile } from "../types.js";
 import { downloadToFile } from "../util/download.js";
 import { CancelledError, isAbortError } from "../util/errors.js";
-import { ensureDir } from "../util/fs.js";
+import { ensureDir, partFilePath } from "../util/fs.js";
+
+/**
+ * Process-global CDN concurrency pool: at most 4 simultaneous downloads
+ * across ALL concurrently exported files (mirrors the S3 pool 4 plan target).
+ */
+const cdnPool = pLimit(4);
 
 /** Re-throw cancellation; never let it be swallowed into a per-ref skip. */
 function rethrowIfCancelled(err: unknown): void {
@@ -134,16 +141,14 @@ export async function runAssetsStep(
   // Sort refs lexicographically for determinism.
   refs.sort();
 
-  const limit = pLimit(4);
-
   let totalBytes = 0;
   let count = 0;
   let skippedAssets = 0;
 
-  // 3. Download each ref with bounded concurrency.
+  // 3. Download each ref with bounded concurrency (process-global pool).
   await Promise.all(
     refs.map((ref) =>
-      limit(async () => {
+      cdnPool(async () => {
         // Check cancellation before starting this task.
         if (ctx.signal?.aborted) {
           throw ctx.signal.reason instanceof Error
@@ -157,29 +162,60 @@ export async function runAssetsStep(
         // unchanged by encodeURIComponent).
         const safeRef = encodeURIComponent(ref);
 
-        const destPath = path.join(assetsDir, safeRef);
-        const url = images[ref];
-        if (!url) {
+        const finalBasePath = path.join(assetsDir, safeRef);
+        const urlOrUndef = images[ref];
+        if (!urlOrUndef) {
           skippedAssets += 1;
           ctx.report.warn(`asset ${ref}: no URL in fills response`);
           return;
         }
+        // Narrowed to string for use in the attempt() closure below.
+        const url: string = urlOrUndef;
 
-        try {
-          // Download to the extensionless ref path first.
-          const { bytes, contentType } = await downloadToFile(url, destPath, {
+        /**
+         * Attempt one download. The download destination is a `.part-*` temp
+         * path derived from `finalBasePath` — this makes crash residue
+         * sweepable by sweepPartFiles (matches PART_SUFFIX_PATTERN). We read
+         * the first bytes from that temp file, sniff the extension, then do a
+         * single rename to the final `{safeRef}{ext}` name.
+         *
+         * Returns { bytes, ext } on success, or throws (cancellation re-raised,
+         * other errors returned to the retry wrapper as a thrown value).
+         */
+        async function attempt(): Promise<{
+          bytes: number;
+          ext: string;
+        }> {
+          // partFilePath produces `{finalBasePath}.part-{pid}-{rand}`, which
+          // matches PART_SUFFIX_PATTERN and is swept by sweepPartFiles.
+          const tmpPath = partFilePath(finalBasePath);
+          const { bytes, contentType } = await downloadToFile(url, tmpPath, {
             signal: ctx.signal,
           });
 
-          // Read first 16 bytes to sniff the format.
-          const firstBytes = await readFirstBytes(destPath, 16);
+          // Read first 16 bytes from the temp file to sniff the image format.
+          const firstBytes = await readFirstBytes(tmpPath, 16);
           const ext = sniffImageExt({ contentType, firstBytes });
 
-          // Rename to add the correct extension (same dir, overwrites on rerun).
+          // Single rename: temp → final extension-bearing name (overwrites on rerun).
           const finalPath = path.join(assetsDir, `${safeRef}${ext}`);
-          await rename(destPath, finalPath);
+          await rename(tmpPath, finalPath);
 
-          totalBytes += bytes;
+          return { bytes, ext };
+        }
+
+        try {
+          let result: { bytes: number; ext: string } | undefined;
+          try {
+            result = await attempt();
+          } catch (firstErr) {
+            // Re-raise cancellation immediately — never retry it.
+            rethrowIfCancelled(firstErr);
+            // Retry ONCE on any other failure (mirrors thumbnail.ts bounded retry).
+            result = await attempt();
+          }
+
+          totalBytes += result.bytes;
           count += 1;
         } catch (err) {
           rethrowIfCancelled(err);

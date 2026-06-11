@@ -205,6 +205,11 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
     if (!artifact) return false;
     // A recorded skip counts as fresh (we deliberately produced nothing).
     if (artifact.skipped !== undefined) return true;
+    // For assets: partial results (skippedAssets > 0) are stale regardless of
+    // whether an on-disk path exists — gaps must be refilled on the next run.
+    // Check this BEFORE the path-exists gate so a partial run with a real
+    // assets/images dir is still treated as incomplete.
+    if (kind === "assets" && (artifact.skippedAssets ?? 0) > 0) return false;
     const primary = primaryArtifactPath(entry, kind, artifact);
     if (primary !== null) return pathExists(primary);
     // No path to verify. Two sub-cases:
@@ -219,12 +224,12 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
     //   • artifact has no path AND count === 0 recorded → fresh (no-op run)
     //   • artifact has no path AND count > 0 (or count absent) → stale
     //   • artifact has a path → verified above via pathExists
-    // The same "entry alone suffices for count-0" rule applies to any future
-    // path-less kinds (fig, etc.) that may also have zero-output no-op cases.
+    // Guard the count-0 rule to `assets` so phase 9's `fig` kind must opt in
+    // deliberately (a fig artifact with count=0 has no such exemption).
     if (kind === "pdf") return false;
-    // For assets (and any future path-less kind): fresh only if count is
-    // explicitly recorded as 0 (meaning the step ran and found nothing to do).
-    return artifact.count === 0;
+    if (kind === "assets") return artifact.count === 0;
+    // Any other path-less kind (e.g. future `fig`): not fresh unless it opts in.
+    return false;
   }
 
   async function beginFile(
@@ -310,6 +315,9 @@ export async function openManifest(outRoot: string): Promise<ManifestStore> {
         : {}),
       ...(info?.path !== undefined ? { path: info.path } : {}),
       ...(info?.note !== undefined ? { note: info.note } : {}),
+      ...(info?.skippedAssets !== undefined
+        ? { skippedAssets: info.skippedAssets }
+        : {}),
     };
     await save();
   }

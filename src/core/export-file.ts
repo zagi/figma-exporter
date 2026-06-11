@@ -46,6 +46,11 @@ type StepOutcome =
       path?: string;
       /** Free-form note (e.g. pdf merge-cap), surfaced in the manifest. */
       note?: string;
+      /**
+       * Per-ref download failures tolerated in a partial assets run. Recorded
+       * in the manifest so isFresh treats the artifact as stale until gaps fill.
+       */
+      skippedAssets?: number;
     }
   | { kind: "skipped"; reason: string };
 
@@ -161,7 +166,12 @@ function buildRegistry(ctx: ExportContext): StepDef[] {
           // (an empty run has no directory to verify on disk).
           ...(r.count > 0 ? { path: "assets/images" } : {}),
           ...(r.skippedAssets > 0
-            ? { note: `${r.skippedAssets} asset(s) failed` }
+            ? {
+                note: `${r.skippedAssets} asset(s) failed`,
+                // Pass through so isFresh treats this artifact as stale and
+                // the next run re-attempts the missing refs.
+                skippedAssets: r.skippedAssets,
+              }
             : {}),
         };
       },
@@ -226,6 +236,9 @@ export async function exportFile(
             : {}),
           ...(outcome.path !== undefined ? { path: outcome.path } : {}),
           ...(outcome.note !== undefined ? { note: outcome.note } : {}),
+          ...(outcome.skippedAssets !== undefined
+            ? { skippedAssets: outcome.skippedAssets }
+            : {}),
         });
         artifacts[step.kind] = "done";
         // Frames that failed to render are a soft warning, not a step failure —

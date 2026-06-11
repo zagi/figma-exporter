@@ -38,6 +38,7 @@ import type { FigmaApi } from "../src/api/client.js";
 import { createApi } from "../src/api/client.js";
 import { createLimiter } from "../src/api/limiter.js";
 import type { GetImageFillsResponse } from "../src/api/types.js";
+import { openManifest } from "../src/core/manifest.js";
 import { runAssetsStep, sniffImageExt } from "../src/steps/assets.js";
 import type { PlannedFile } from "../src/types.js";
 import {
@@ -317,11 +318,11 @@ describe("runAssetsStep — empty fills map", () => {
   });
 });
 
-describe("runAssetsStep — one-ref-403-once", () => {
+describe("runAssetsStep — one-ref-fails-permanently (two faults to beat retry)", () => {
   it("skips the failing ref, downloads the other, warns, skippedAssets=1", async () => {
     // The fills route serves ref-aaa at /cdn/png/ref-aaa and ref-bbb at /cdn/raw/png/ref-bbb.
-    // Inject a 403 fault for ref-bbb's CDN path.
-    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[1] as string, 403);
+    // Inject 2 faults for ref-bbb so both the first attempt AND the retry fail.
+    mock.faults.cdnFailTimes(IMAGE_FILL_REFS[1] as string, 403, 2);
 
     const reporter = new RecordingReporter();
     const ctx = makeCtx({ api: realApi(), report: reporter });
@@ -350,9 +351,9 @@ describe("runAssetsStep — one-ref-403-once", () => {
 
 describe("runAssetsStep — ALL fail", () => {
   it("returns skipped and leaves no assets dirs", async () => {
-    // Inject 403 faults for BOTH refs.
-    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[0] as string, 403);
-    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[1] as string, 403);
+    // 2 faults each — exhausts first attempt + retry for every ref.
+    mock.faults.cdnFailTimes(IMAGE_FILL_REFS[0] as string, 403, 2);
+    mock.faults.cdnFailTimes(IMAGE_FILL_REFS[1] as string, 403, 2);
 
     const reporter = new RecordingReporter();
     const ctx = makeCtx({ api: realApi(), report: reporter });
@@ -375,9 +376,9 @@ describe("runAssetsStep — ALL fail", () => {
     const priorFile = path.join(assetsDir, "x.png");
     await writeFile(priorFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
-    // Inject 403 faults for BOTH refs so this run's downloads all fail.
-    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[0] as string, 403);
-    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[1] as string, 403);
+    // 2 faults each — exhausts first attempt + retry for every ref.
+    mock.faults.cdnFailTimes(IMAGE_FILL_REFS[0] as string, 403, 2);
+    mock.faults.cdnFailTimes(IMAGE_FILL_REFS[1] as string, 403, 2);
 
     const ctx = makeCtx({ api: realApi() });
     const r = await runAssetsStep(ctx, planned());
@@ -515,5 +516,98 @@ describe("runAssetsStep — refs sorted lexicographically", () => {
 
     if ("skipped" in r) throw new Error("expected done");
     expect(r.count).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// New tests: 5a partial-fail staleness, 5b transient-fail retry, 5c .bin ext.
+// ---------------------------------------------------------------------------
+
+describe("runAssetsStep — partial-fail then rerun fills gap (5a)", () => {
+  it("first run: one ref perma-fails → skippedAssets=1 in manifest; rerun: re-runs and fills gap", async () => {
+    // Use a real manifest so we can verify isFresh behaviour.
+    const manifest = await openManifest(dir);
+    const file = planned();
+    await mkdir(file.dir, { recursive: true });
+    await manifest.beginFile(file);
+
+    // First run: ref-bbb fails both attempts (2 faults = first attempt + retry).
+    mock.faults.cdnFailTimes(IMAGE_FILL_REFS[1] as string, 403, 2);
+
+    const ctx1 = makeCtx({ api: realApi(), manifest });
+    const r1 = await runAssetsStep(ctx1, file);
+    expect(r1).not.toHaveProperty("skipped");
+    if ("skipped" in r1) throw new Error("unexpected skipped");
+    expect(r1.count).toBe(1);
+    expect(r1.skippedAssets).toBe(1);
+
+    // Record the partial done in the manifest (mirrors what exportFile does).
+    await manifest.markDone(file.key, "assets", {
+      count: r1.count,
+      bytes: r1.bytes,
+      path: r1.count > 0 ? "assets/images" : undefined,
+      skippedAssets: r1.skippedAssets,
+    });
+
+    // isFresh must return false — partial results must not freeze as fresh.
+    expect(await manifest.isFresh(file, "assets")).toBe(false);
+
+    // Second run: fault cleared → ref-bbb downloads successfully.
+    // No faults injected this time.
+    const ctx2 = makeCtx({ api: realApi(), manifest });
+    const r2 = await runAssetsStep(ctx2, file);
+    expect(r2).not.toHaveProperty("skipped");
+    if ("skipped" in r2) throw new Error("unexpected skipped on rerun");
+    expect(r2.count).toBe(2);
+    expect(r2.skippedAssets).toBe(0);
+
+    // Both files now exist in the assets dir.
+    const assetsDir = path.join(dir, "assets", "images");
+    const files = (await readdir(assetsDir)).sort();
+    expect(files).toHaveLength(2);
+  });
+});
+
+describe("runAssetsStep — transient-fail retry succeeds (5b)", () => {
+  it("fault injected once → retry succeeds; skippedAssets=0, count=2", async () => {
+    // ONE fault for ref-bbb: first attempt fails, retry succeeds.
+    mock.faults.cdnFailOnce(IMAGE_FILL_REFS[1] as string, 403);
+
+    const ctx = makeCtx({ api: realApi() });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    if ("skipped" in r) throw new Error("unexpected skipped");
+    // Retry recovered → both refs downloaded.
+    expect(r.count).toBe(2);
+    expect(r.skippedAssets).toBe(0);
+
+    // Both files present in the assets dir.
+    const assetsDir = path.join(dir, "assets", "images");
+    const files = await readdir(assetsDir);
+    expect(files).toHaveLength(2);
+  });
+});
+
+describe("runAssetsStep — unknown bytes → .bin extension (5c)", () => {
+  it("ref served with no content-type and unknown bytes is saved as {ref}.bin", async () => {
+    const ref = "ref-unknown";
+    const binUrl = mock.cdnBinUrl(ref);
+
+    const api = stubApi({
+      getImageFills: () => Promise.resolve(fillsResponse({ [ref]: binUrl })),
+    });
+    const ctx = makeCtx({ api });
+    const r = await runAssetsStep(ctx, planned());
+
+    expect(r).not.toHaveProperty("skipped");
+    if ("skipped" in r) throw new Error("unexpected skipped");
+    expect(r.count).toBe(1);
+
+    // File must be named {ref}.bin.
+    const assetsDir = path.join(dir, "assets", "images");
+    const files = await readdir(assetsDir);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toBe(`${encodeURIComponent(ref)}.bin`);
   });
 });
