@@ -1,0 +1,343 @@
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { createApi } from "../src/api/client.js";
+import { createLimiter } from "../src/api/limiter.js";
+import { ApiError } from "../src/util/errors.js";
+import {
+  FILE_KEYS,
+  IMAGE_FILL_REFS,
+  PNG_1X1_BYTES,
+  TEAM_IDS,
+} from "./mock-figma/fixtures.js";
+import { type MockFigma, startMockFigma } from "./mock-figma/server.js";
+
+let mock: MockFigma;
+
+beforeAll(async () => {
+  mock = await startMockFigma();
+});
+afterAll(async () => {
+  await mock.close();
+});
+beforeEach(() => {
+  mock.faults.reset();
+  // Clear hit buckets between tests.
+  for (const k of Object.keys(mock.hits)) delete mock.hits[k];
+  for (const k of Object.keys(mock.records)) delete mock.records[k];
+});
+
+/** A fast-limiter client pointed at the mock (rpm high so it never gates). */
+function fastClient(token = "integration-token-123456") {
+  return createApi({
+    token,
+    baseUrl: mock.baseUrl,
+    limiter: createLimiter({ rpm: 6000 }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths — assert typed fields come through.
+// ---------------------------------------------------------------------------
+describe("happy paths", () => {
+  it("getMe returns the user with email", async () => {
+    const me = await fastClient().getMe();
+    expect(me.handle).toBe("Ada Lovelace");
+    expect(me.email).toBe("ada@example.com");
+    expect(mock.hits.me).toBe(1);
+  });
+
+  it("getTeamProjects returns projects", async () => {
+    const res = await fastClient().getTeamProjects(TEAM_IDS[0]);
+    expect(res.name).toBe("Design Systems");
+    expect(res.projects.map((p) => p.id)).toEqual(["proj-1", "proj-2"]);
+  });
+
+  it("getProjectFiles returns files (incl. one without thumbnail)", async () => {
+    const res = await fastClient().getProjectFiles("proj-1");
+    expect(res.files).toHaveLength(2);
+    const tokens = res.files.find((f) => f.key === FILE_KEYS.tokens);
+    expect(tokens?.thumbnail_url).toBeUndefined();
+  });
+
+  it("getFileResponse returns a 200 Response with body unconsumed", async () => {
+    const res = await fastClient().getFileResponse(FILE_KEYS.components);
+    expect(res.status).toBe(200);
+    expect(res.bodyUsed).toBe(false);
+    const body = (await res.json()) as { name: string };
+    expect(body.name).toBe("Components");
+  });
+
+  it("getFileShallow uses ?depth=2 and returns the 2-page document", async () => {
+    const res = await fastClient().getFileShallow(FILE_KEYS.components);
+    expect(res.document.children).toHaveLength(2);
+    const [page1, page2] = res.document.children;
+    expect(page1?.children).toHaveLength(3);
+    expect(page2?.children).toHaveLength(0);
+    // One of page1's frames is invisible.
+    const hidden = page1?.children.find((c) => c.visible === false);
+    expect(hidden).toBeDefined();
+  });
+
+  it("getFileMeta returns file metadata", async () => {
+    const res = await fastClient().getFileMeta(FILE_KEYS.components);
+    expect(res.file.name).toBe("Components");
+    expect(res.file.creator.handle).toBe("Ada Lovelace");
+  });
+
+  it("getImageFills returns a refs→url map", async () => {
+    const res = await fastClient().getImageFills(FILE_KEYS.components);
+    expect(Object.keys(res.meta.images).sort()).toEqual(
+      [...IMAGE_FILL_REFS].sort(),
+    );
+    for (const url of Object.values(res.meta.images)) {
+      expect(url).toContain("/cdn/");
+    }
+  });
+
+  it("renderImages returns an id→url map", async () => {
+    const ids = ["1:2", "1:4"];
+    const map = await fastClient().renderImages(FILE_KEYS.components, ids, {
+      format: "pdf",
+    });
+    expect(Object.keys(map).sort()).toEqual(ids.slice().sort());
+    expect(map["1:2"]).toContain(".pdf");
+  });
+
+  it("CDN bytes round-trip as a valid PNG", async () => {
+    const fills = await fastClient().getImageFills(FILE_KEYS.components);
+    const url = Object.values(fills.meta.images)[0];
+    expect(url).toBeDefined();
+    const res = await fetch(url as string);
+    const buf = Buffer.from(await res.arrayBuffer());
+    expect(buf.equals(PNG_1X1_BYTES)).toBe(true);
+    // PNG signature.
+    expect(buf.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Auth.
+// ---------------------------------------------------------------------------
+describe("auth", () => {
+  it("missing token header → 401 AuthError", async () => {
+    // Bypass the client (which always sends the header) to hit the mock's guard.
+    const res = await fetch(`${mock.baseUrl}/v1/me`);
+    expect(res.status).toBe(401);
+  });
+
+  it("403 from the API → AuthError mentioning scope", async () => {
+    // The mock has no direct 403 toggle; inject a 403 via a typed fetch stub.
+    const make403: typeof fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ err: "Forbidden" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    const api = createApi({
+      token: "x-token-123456",
+      baseUrl: mock.baseUrl,
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: make403,
+    });
+    const err = await api.getMe().then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toMatchObject({ name: "AuthError" });
+    expect((err as Error).message.toLowerCase()).toContain("scope");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fault recovery.
+// ---------------------------------------------------------------------------
+describe("fault recovery", () => {
+  it("429-once on /v1/files recovers; retry is >= Retry-After later", async () => {
+    // Use the DEFAULT limiter rpm so on429 actually stalls (high rpm would too,
+    // because on429 sets a hard globalResumeAt). retryAfter=1s keeps it fast.
+    const api = createApi({
+      token: "retry-token-123456",
+      baseUrl: mock.baseUrl,
+      limiter: createLimiter({ rpm: 600 }),
+    });
+    mock.faults.once429("file", 1); // Retry-After: 1s
+
+    const res = await api.getFileResponse(FILE_KEYS.components);
+    expect(res.status).toBe(200);
+
+    const rec = mock.records.file;
+    expect(rec).toBeDefined();
+    if (!rec) throw new Error("unreachable");
+    expect(rec.count).toBe(2);
+    const [first, second] = rec.timestamps;
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    // on429 sets resume = now + retryAfter(1000) + pad(1000) = +2000ms.
+    expect((second ?? 0) - (first ?? 0)).toBeGreaterThanOrEqual(1000);
+  });
+
+  it("500-twice-then-200 succeeds with 3 hits", async () => {
+    mock.faults.times500("fileMeta", 2);
+    const res = await fastClient().getFileMeta(FILE_KEYS.components);
+    expect(res.file.name).toBe("Components");
+    expect(mock.hits.fileMeta).toBe(3);
+  });
+
+  it("htmlOnce (non-JSON 200) succeeds on retry", async () => {
+    mock.faults.htmlOnce("me");
+    const me = await fastClient().getMe();
+    expect(me.handle).toBe("Ada Lovelace");
+    expect(mock.hits.me).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// renderImages chunking + bisect.
+// ---------------------------------------------------------------------------
+describe("renderImages chunking", () => {
+  it("120 short ids → 3 chunks (3 hits), merged map", async () => {
+    const ids = Array.from({ length: 120 }, (_, i) => `1:${i}`);
+    const map = await fastClient().renderImages(FILE_KEYS.components, ids, {
+      format: "png",
+    });
+    expect(Object.keys(map)).toHaveLength(120);
+    expect(mock.hits.images).toBe(3); // 50 + 50 + 20
+    for (const id of ids) expect(map[id]).toContain(".png");
+  });
+
+  it("very long ids trip the 6000-char cap before the 50-count cap", async () => {
+    // 40 ids each ~300 chars → joined length blows past 6000 well before 50 ids.
+    const ids = Array.from({ length: 40 }, (_, i) => `${i}:${"a".repeat(300)}`);
+    const map = await fastClient().renderImages(FILE_KEYS.components, ids, {
+      format: "png",
+    });
+    expect(Object.keys(map)).toHaveLength(40);
+    // Each chunk holds floor(6000/301) ≈ 19 ids, so > 2 chunks (count cap would
+    // have given just 1).
+    expect(mock.hits.images).toBeGreaterThan(2);
+  });
+
+  it("isolates a poison id via bisect; others get urls", async () => {
+    const ids = Array.from({ length: 16 }, (_, i) => `9:${i}`);
+    const poison = "9:7";
+    mock.faults.poisonIds([poison]);
+
+    const map = await fastClient().renderImages(FILE_KEYS.components, ids, {
+      format: "png",
+    });
+    expect(map[poison]).toBeNull();
+    for (const id of ids) {
+      if (id === poison) continue;
+      expect(map[id]).toContain(".png");
+    }
+    // Bisecting 16 ids: 1 initial 400 + ~2*log2(16) probing requests + the
+    // recovered leaves. Keep it comfortably small.
+    expect(mock.hits.images).toBeLessThanOrEqual(2 * Math.log2(16) + 4);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// renderImages {err: ...} transient handling (behavioral, via fetch injection).
+//
+// These exercise the 5s post-`{err}` retry pause, so they run under FAKE timers
+// (the injected fetch resolves synchronously, so no real I/O races the clock).
+// ---------------------------------------------------------------------------
+
+/** Wrap a (url)→Response producer into a fully-typed `fetch` stub. */
+function fetchStub(producer: (url: URL) => Response): {
+  impl: typeof fetch;
+  calls: () => number;
+} {
+  let calls = 0;
+  const impl: typeof fetch = (input) => {
+    calls += 1;
+    const url = new URL(
+      typeof input === "string" || input instanceof URL
+        ? String(input)
+        : input.url,
+    );
+    return Promise.resolve(producer(url));
+  };
+  return { impl, calls: () => calls };
+}
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("renderImages err handling", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("retries a chunk that returns {err} once, then succeeds", async () => {
+    const stub = fetchStub((url) => {
+      const ids = (url.searchParams.get("ids") ?? "").split(",");
+      if (stub.calls() === 1)
+        return jsonResponse({ err: "rendering", images: {} });
+      const images: Record<string, string> = {};
+      for (const id of ids) images[id] = `http://cdn/${id}.png`;
+      return jsonResponse({ err: null, images });
+    });
+
+    const api = createApi({
+      token: "err-token-123456",
+      baseUrl: "http://mock.local",
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: stub.impl,
+    });
+    const promise = api.renderImages(FILE_KEYS.components, ["1:2"], {
+      format: "png",
+    });
+    await vi.advanceTimersByTimeAsync(5000); // past the err-retry pause
+    const map = await promise;
+    expect(stub.calls()).toBe(2);
+    expect(map["1:2"]).toBe("http://cdn/1:2.png");
+  });
+
+  it("nulls out the chunk when {err} persists across the retry", async () => {
+    const stub = fetchStub(() =>
+      jsonResponse({ err: "still rendering", images: {} }),
+    );
+    const api = createApi({
+      token: "err2-token-123456",
+      baseUrl: "http://mock.local",
+      limiter: createLimiter({ rpm: 6000 }),
+      fetchImpl: stub.impl,
+    });
+    const promise = api.renderImages(FILE_KEYS.components, ["1:2", "1:3"], {
+      format: "png",
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    const map = await promise;
+    expect(map["1:2"]).toBeNull();
+    expect(map["1:3"]).toBeNull();
+    expect(stub.calls()).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 404.
+// ---------------------------------------------------------------------------
+describe("not found", () => {
+  it("unknown team → ApiError 404, no retry", async () => {
+    const api = fastClient();
+    await expect(api.getTeamProjects("nope")).rejects.toBeInstanceOf(ApiError);
+    expect(mock.hits["teamProjects:nope"]).toBe(1);
+  });
+});

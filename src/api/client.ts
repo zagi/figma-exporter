@@ -1,0 +1,442 @@
+import { apiBaseUrl } from "../config/token.js";
+import { ApiError, AuthError, isAbortError } from "../util/errors.js";
+import { redactor } from "../util/log.js";
+import { createLimiter, type Limiter } from "./limiter.js";
+import {
+  backoffDelay,
+  isRetryableError,
+  isRetryableStatus,
+  MAX_ATTEMPTS,
+  sleep,
+} from "./retry.js";
+import type {
+  GetFileMetaResponse,
+  GetFileResponse,
+  GetImageFillsResponse,
+  GetImagesResponse,
+  GetMeResponse,
+  GetProjectFilesResponse,
+  GetTeamProjectsResponse,
+} from "./types.js";
+
+export interface FigmaApi {
+  getMe(): Promise<GetMeResponse>;
+  getTeamProjects(teamId: string): Promise<GetTeamProjectsResponse>;
+  getProjectFiles(projectId: string): Promise<GetProjectFilesResponse>;
+  /**
+   * Headers-validated 200 `Response`. The body is deliberately NOT consumed —
+   * the caller streams it straight to `document.json` (phase 5). Body/inactivity
+   * timeouts are handled by the download util in phase 5; only the 30s headers
+   * timeout applies here.
+   */
+  getFileResponse(key: string): Promise<Response>;
+  /** Shallow file tree via `?depth=2` (pages + top-level frames only). */
+  getFileShallow(key: string): Promise<GetFileResponse>;
+  getFileMeta(key: string): Promise<GetFileMetaResponse>;
+  renderImages(
+    key: string,
+    ids: string[],
+    opts: { format: "pdf" | "png"; scale?: number },
+  ): Promise<Record<string, string | null>>;
+  getImageFills(key: string): Promise<GetImageFillsResponse>;
+}
+
+export interface CreateApiOptions {
+  token: string;
+  baseUrl?: string;
+  limiter?: Limiter;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+/** Headers timeout for every attempt. Body timeouts are deferred to phase 5. */
+const HEADERS_TIMEOUT_MS = 30_000;
+/** Max times a single request may be re-queued after a 429 before giving up. */
+const MAX_429_REQUEUES = 5;
+/** Fallback Retry-After when the header is missing/unparseable. */
+const DEFAULT_RETRY_AFTER_MS = 60_000;
+/** Bytes of a bad body to surface (redacted) in an F22 ApiError. */
+const BODY_SNIPPET_LEN = 200;
+
+// renderImages chunking limits.
+const MAX_IDS_PER_CHUNK = 50;
+const MAX_JOINED_IDS_CHARS = 6000;
+/** Wait before the single retry of a chunk that returned `{err: ...}`. */
+const ERR_CHUNK_RETRY_MS = 5000;
+
+/**
+ * Internal sentinel: a 200 arrived on a JSON endpoint but the content-type was
+ * not JSON. Retried at most once (per spec), then converted to an ApiError that
+ * includes the first redacted bytes of the offending body.
+ */
+class NonJsonResponseError extends Error {
+  constructor(readonly snippet: string) {
+    super("non-JSON response");
+    this.name = "NonJsonResponseError";
+  }
+}
+
+/**
+ * Internal control-flow signal: re-queue this attempt because of a 429. Carries
+ * the parsed Retry-After so the loop can re-pump the limiter.
+ */
+class RequeueSignal {
+  constructor(readonly retryAfterMs: number) {}
+}
+
+/** Parse a Retry-After header: integer seconds OR HTTP-date. Fallback 60s. */
+export function parseRetryAfterMs(
+  value: string | null,
+  now: number = Date.now(),
+): number {
+  if (value === null) return DEFAULT_RETRY_AFTER_MS;
+  const trimmed = value.trim();
+  if (trimmed === "") return DEFAULT_RETRY_AFTER_MS;
+
+  // Integer seconds.
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) * 1000;
+  }
+
+  // HTTP-date.
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, dateMs - now);
+  }
+
+  return DEFAULT_RETRY_AFTER_MS;
+}
+
+export function createApi(opts: CreateApiOptions): FigmaApi {
+  const token = opts.token;
+  const baseUrl = opts.baseUrl ?? apiBaseUrl();
+  const limiter = opts.limiter ?? createLimiter({});
+  const callerSignal = opts.signal;
+  const doFetch = opts.fetchImpl ?? fetch;
+
+  // Make sure the token can never leak through a thrown message.
+  redactor.add(token);
+
+  /** Build an ApiError whose message is always redacted, never includes headers. */
+  function apiError(
+    message: string,
+    status: number,
+    retryAfterMs?: number,
+  ): ApiError {
+    return new ApiError(redactor.redact(message), status, retryAfterMs);
+  }
+
+  /**
+   * Perform a single fetch attempt against `path` (already query-encoded).
+   *
+   * Returns the raw 200 `Response` on success. Throws:
+   *  - AuthError for 401/403 (no retry),
+   *  - ApiError for 404 (no retry) and non-retryable 4xx,
+   *  - RequeueSignal for 429 (caller re-queues, up to a cap),
+   *  - NonJsonResponseError when `expectJson` and content-type is not JSON,
+   *  - a 5xx-derived ApiError / network error / TimeoutError for retryable paths.
+   */
+  async function attempt(path: string, expectJson: boolean): Promise<Response> {
+    await limiter.acquire(callerSignal);
+
+    const timeoutSignal = AbortSignal.timeout(HEADERS_TIMEOUT_MS);
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : timeoutSignal;
+
+    const res = await doFetch(`${baseUrl}${path}`, {
+      headers: { "X-Figma-Token": token },
+      signal,
+    });
+
+    const status = res.status;
+
+    if (status === 200) {
+      if (expectJson) {
+        const contentType = res.headers.get("content-type") ?? "";
+        if (!contentType.includes("application/json")) {
+          // Read the (small) body for diagnostics; redact + truncate later.
+          let body = "";
+          try {
+            body = await res.text();
+          } catch {
+            body = "";
+          }
+          throw new NonJsonResponseError(body.slice(0, BODY_SNIPPET_LEN));
+        }
+      }
+      return res;
+    }
+
+    if (status === 401) {
+      throw new AuthError(redactor.redact("Figma API rejected token (401)"));
+    }
+    if (status === 403) {
+      throw new AuthError(
+        redactor.redact(
+          "Figma API returned 403 Forbidden — token may be valid but lack the required scope (PAT scope) for this resource",
+        ),
+      );
+    }
+    if (status === 404) {
+      throw apiError(`Figma API returned 404 Not Found for ${path}`, 404);
+    }
+    if (status === 429) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+      throw new RequeueSignal(retryAfterMs);
+    }
+    if (isRetryableStatus(status)) {
+      throw apiError(`Figma API returned ${status}`, status);
+    }
+    // Any other 4xx (e.g. 400, 414) — not retryable.
+    throw apiError(`Figma API returned ${status} for ${path}`, status);
+  }
+
+  /**
+   * Drive `attempt` through the retry + 429-requeue policy and return the raw
+   * 200 `Response`. Used by every endpoint method.
+   */
+  async function requestCore(
+    path: string,
+    expectJson: boolean,
+  ): Promise<Response> {
+    let requeues = 0;
+    let nonJsonRetries = 0;
+    let lastError: unknown;
+
+    for (let attemptNo = 0; attemptNo < MAX_ATTEMPTS; attemptNo++) {
+      try {
+        return await attempt(path, expectJson);
+      } catch (err) {
+        // 429 re-queue: re-pump the limiter and retry WITHOUT consuming an
+        // attempt-budget slot (only the 429 cap applies).
+        if (err instanceof RequeueSignal) {
+          limiter.on429(err.retryAfterMs);
+          requeues += 1;
+          if (requeues > MAX_429_REQUEUES) {
+            throw apiError(
+              `Figma API returned 429 Too Many Requests (gave up after ${MAX_429_REQUEUES} retries)`,
+              429,
+              err.retryAfterMs,
+            );
+          }
+          // on429 stalled the limiter; the next acquire() will block until the
+          // resume instant, so no explicit sleep is needed here.
+          attemptNo -= 1; // do not count this against MAX_ATTEMPTS
+          continue;
+        }
+
+        // Non-JSON 200: retry at most once, then F22 ApiError with body snippet.
+        // Also converts here when no attempt budget remains, so the internal
+        // sentinel never escapes via the loop's terminal throw.
+        if (err instanceof NonJsonResponseError) {
+          nonJsonRetries += 1;
+          const outOfBudget = attemptNo >= MAX_ATTEMPTS - 1;
+          if (nonJsonRetries > 1 || outOfBudget) {
+            throw apiError(
+              `Figma API returned 200 with a non-JSON body: ${err.snippet}`,
+              200,
+            );
+          }
+          lastError = err;
+          continue;
+        }
+
+        // User/programmatic abort: propagate immediately.
+        if (isAbortError(err)) {
+          throw err;
+        }
+
+        // Retryable network/timeout error or a 5xx ApiError.
+        const retryableHttp =
+          err instanceof ApiError && isRetryableStatus(err.status);
+        if (isRetryableError(err) || retryableHttp) {
+          lastError = err;
+          if (attemptNo < MAX_ATTEMPTS - 1) {
+            await sleep(backoffDelay(attemptNo), callerSignal);
+            continue;
+          }
+          throw err;
+        }
+
+        // Anything else (AuthError, 404, other 4xx) — not retryable.
+        throw err;
+      }
+    }
+
+    // Defensive: the loop above always throws an ApiError/AuthError on its final
+    // iteration, so this is effectively unreachable — but never let an internal
+    // sentinel escape if control somehow falls through.
+    if (lastError instanceof NonJsonResponseError) {
+      throw apiError(
+        `Figma API returned 200 with a non-JSON body: ${lastError.snippet}`,
+        200,
+      );
+    }
+    throw lastError ?? apiError(`Figma API request failed for ${path}`, 0);
+  }
+
+  /** Fetch a JSON endpoint and parse the body. */
+  async function getJson<T>(path: string): Promise<T> {
+    const res = await requestCore(path, true);
+    return (await res.json()) as T;
+  }
+
+  // -------------------------------------------------------------------------
+  // renderImages helpers
+  // -------------------------------------------------------------------------
+
+  /** Build the images path for a set of ids. */
+  function imagesPath(
+    key: string,
+    ids: string[],
+    opts: { format: "pdf" | "png"; scale?: number },
+  ): string {
+    const params = new URLSearchParams();
+    params.set("ids", ids.join(","));
+    params.set("format", opts.format);
+    if (opts.scale !== undefined) params.set("scale", String(opts.scale));
+    return `/v1/images/${encodeURIComponent(key)}?${params.toString()}`;
+  }
+
+  /**
+   * Split `ids` into chunks of at most MAX_IDS_PER_CHUNK ids whose joined length
+   * (comma-separated) does not exceed MAX_JOINED_IDS_CHARS.
+   */
+  function chunkIds(ids: string[]): string[][] {
+    const chunks: string[][] = [];
+    let current: string[] = [];
+    let joinedLen = 0;
+
+    for (const id of ids) {
+      // +1 for the joining comma once `current` is non-empty.
+      const addedLen = current.length === 0 ? id.length : id.length + 1;
+      const wouldExceedChars = joinedLen + addedLen > MAX_JOINED_IDS_CHARS;
+      const wouldExceedCount = current.length >= MAX_IDS_PER_CHUNK;
+
+      if (current.length > 0 && (wouldExceedChars || wouldExceedCount)) {
+        chunks.push(current);
+        current = [];
+        joinedLen = 0;
+      }
+      current.push(id);
+      joinedLen += current.length === 1 ? id.length : id.length + 1;
+    }
+    if (current.length > 0) chunks.push(current);
+    return chunks;
+  }
+
+  /**
+   * Render a single chunk. On HTTP 400/414, BISECT recursively to isolate the
+   * poison id(s): a singleton that 400s maps that id to null. All other ids in a
+   * failing chunk are recovered on the smaller halves.
+   */
+  async function renderChunk(
+    key: string,
+    ids: string[],
+    opts: { format: "pdf" | "png"; scale?: number },
+  ): Promise<Record<string, string | null>> {
+    let res: Response;
+    try {
+      res = await requestCore(imagesPath(key, ids, opts), true);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.status === 400 || err.status === 414)
+      ) {
+        if (ids.length === 1) {
+          const only = ids[0];
+          return only === undefined ? {} : { [only]: null };
+        }
+        const mid = Math.floor(ids.length / 2);
+        const left = await renderChunk(key, ids.slice(0, mid), opts);
+        const right = await renderChunk(key, ids.slice(mid), opts);
+        return { ...left, ...right };
+      }
+      throw err;
+    }
+
+    const body = (await res.json()) as GetImagesResponse;
+    if (body.err) {
+      // Transient render error: retry once after a pause, then null-out the chunk.
+      await sleep(ERR_CHUNK_RETRY_MS, callerSignal);
+      let retryRes: Response;
+      try {
+        retryRes = await requestCore(imagesPath(key, ids, opts), true);
+      } catch (err) {
+        if (
+          err instanceof ApiError &&
+          (err.status === 400 || err.status === 414)
+        ) {
+          // Bisect the retry path too rather than nulling a whole large chunk.
+          if (ids.length === 1) {
+            const only = ids[0];
+            return only === undefined ? {} : { [only]: null };
+          }
+          const mid = Math.floor(ids.length / 2);
+          const left = await renderChunk(key, ids.slice(0, mid), opts);
+          const right = await renderChunk(key, ids.slice(mid), opts);
+          return { ...left, ...right };
+        }
+        throw err;
+      }
+      const retryBody = (await retryRes.json()) as GetImagesResponse;
+      if (retryBody.err) {
+        const nulled: Record<string, string | null> = {};
+        for (const id of ids) nulled[id] = null;
+        return nulled;
+      }
+      return { ...retryBody.images };
+    }
+
+    return { ...body.images };
+  }
+
+  return {
+    getMe() {
+      return getJson<GetMeResponse>("/v1/me");
+    },
+    getTeamProjects(teamId: string) {
+      return getJson<GetTeamProjectsResponse>(
+        `/v1/teams/${encodeURIComponent(teamId)}/projects`,
+      );
+    },
+    getProjectFiles(projectId: string) {
+      return getJson<GetProjectFilesResponse>(
+        `/v1/projects/${encodeURIComponent(projectId)}/files`,
+      );
+    },
+    getFileResponse(key: string) {
+      // expectJson=false: do NOT touch the body; the caller streams it.
+      return requestCore(`/v1/files/${encodeURIComponent(key)}`, false);
+    },
+    getFileShallow(key: string) {
+      return getJson<GetFileResponse>(
+        `/v1/files/${encodeURIComponent(key)}?depth=2`,
+      );
+    },
+    getFileMeta(key: string) {
+      return getJson<GetFileMetaResponse>(
+        `/v1/files/${encodeURIComponent(key)}/meta`,
+      );
+    },
+    async renderImages(
+      key: string,
+      ids: string[],
+      opts: { format: "pdf" | "png"; scale?: number },
+    ): Promise<Record<string, string | null>> {
+      const result: Record<string, string | null> = {};
+      if (ids.length === 0) return result;
+      for (const chunk of chunkIds(ids)) {
+        const map = await renderChunk(key, chunk, opts);
+        Object.assign(result, map);
+      }
+      return result;
+    },
+    getImageFills(key: string) {
+      return getJson<GetImageFillsResponse>(
+        `/v1/files/${encodeURIComponent(key)}/images`,
+      );
+    },
+  };
+}

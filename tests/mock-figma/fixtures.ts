@@ -1,0 +1,306 @@
+/**
+ * Compile-time-checked fixtures for the mock Figma server and the API tests.
+ *
+ * Every exported response object uses `satisfies` against the corresponding
+ * `@figma/rest-api-spec` type so that a Figma schema bump (or a typo) is caught
+ * by `tsc`, not at runtime. No `as`/`any` is used at any spec boundary.
+ *
+ * The depth-2 `GetFileResponse` (`fileShallowFixture`) carries a real document
+ * tree built from minimal-but-valid CANVAS/FRAME nodes via the helpers below.
+ * Phase 7 reuses its page/frame shape (2 pages: one with 3 frames incl. a
+ * visible:false frame, one empty page).
+ */
+import type {
+  CanvasNode,
+  DocumentNode,
+  FrameNode,
+  GetFileMetaResponse,
+  GetFileResponse,
+  GetImageFillsResponse,
+  GetImagesResponse,
+  GetMeResponse,
+  GetProjectFilesResponse,
+  GetTeamProjectsResponse,
+  User,
+} from "@figma/rest-api-spec";
+
+// ---------------------------------------------------------------------------
+// Real binary fixtures (valid PNG + PDF) — phases 7/8 reuse these bytes.
+// ---------------------------------------------------------------------------
+
+/** A minimal valid 1×1 opaque-red PNG (8-bit RGB, 69 bytes). */
+export const PNG_1X1_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+/** Bytes of {@link PNG_1X1_BASE64}. */
+export const PNG_1X1_BYTES: Buffer = Buffer.from(PNG_1X1_BASE64, "base64");
+
+/** A minimal valid single-page PDF (612×792 empty page, 345 bytes). */
+export const PDF_ONE_PAGE_BASE64 =
+  "JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvUmVzb3VyY2VzIDw8ID4+ID4+CmVuZG9iagp4cmVmCjAgNAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNCAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKMjAzCiUlRU9G";
+
+/** Bytes of {@link PDF_ONE_PAGE_BASE64}. */
+export const PDF_ONE_PAGE_BYTES: Buffer = Buffer.from(
+  PDF_ONE_PAGE_BASE64,
+  "base64",
+);
+
+// ---------------------------------------------------------------------------
+// Node-tree builders (minimal valid CANVAS / FRAME satisfying the spec).
+// ---------------------------------------------------------------------------
+
+/** A minimal FRAME node with every required trait field populated. */
+function makeFrame(id: string, name: string, visible = true): FrameNode {
+  const frame = {
+    id,
+    name,
+    type: "FRAME",
+    scrollBehavior: "SCROLLS",
+    // HasBlendModeAndOpacityTrait
+    blendMode: "NORMAL",
+    // HasChildrenTrait
+    children: [],
+    // HasLayoutTrait
+    absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+    absoluteRenderBounds: { x: 0, y: 0, width: 100, height: 100 },
+    // HasFramePropertiesTrait
+    clipsContent: true,
+    // HasGeometryTrait (MinimalFillsTrait + MinimalStrokesTrait)
+    fills: [],
+    strokes: [],
+    strokeWeight: 1,
+    strokeAlign: "INSIDE",
+    // HasEffectsTrait
+    effects: [],
+    ...(visible ? {} : { visible: false }),
+  } satisfies FrameNode;
+  return frame;
+}
+
+/** A minimal CANVAS (page) node holding the given top-level frames. */
+function makeCanvas(
+  id: string,
+  name: string,
+  children: FrameNode[],
+): CanvasNode {
+  const canvas = {
+    id,
+    name,
+    type: "CANVAS",
+    scrollBehavior: "SCROLLS",
+    children,
+    backgroundColor: { r: 0, g: 0, b: 0, a: 1 },
+    prototypeStartNodeID: null,
+    flowStartingPoints: [],
+    prototypeDevice: { type: "NONE", rotation: "NONE" },
+  } satisfies CanvasNode;
+  return canvas;
+}
+
+/**
+ * Document tree for the shallow (depth-2) fixture:
+ *  - Page 1 "Cover": 3 frames, one of which is visible:false.
+ *  - Page 2 "Empty": no frames.
+ */
+function makeDocument(): DocumentNode {
+  const page1 = makeCanvas("0:1", "Cover", [
+    makeFrame("1:2", "Hero"),
+    makeFrame("1:3", "Hidden Frame", false),
+    makeFrame("1:4", "Footer"),
+  ]);
+  const page2 = makeCanvas("0:2", "Empty", []);
+  const doc = {
+    id: "0:0",
+    name: "Document",
+    type: "DOCUMENT",
+    scrollBehavior: "SCROLLS",
+    children: [page1, page2],
+  } satisfies DocumentNode;
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// Users.
+// ---------------------------------------------------------------------------
+
+const userAda = {
+  id: "u-ada",
+  handle: "Ada Lovelace",
+  img_url: "https://cdn.example.com/avatars/ada.png",
+} satisfies User;
+
+const userBabbage = {
+  id: "u-babbage",
+  handle: "Charles Babbage",
+  img_url: "https://cdn.example.com/avatars/babbage.png",
+} satisfies User;
+
+// ---------------------------------------------------------------------------
+// /v1/me
+// ---------------------------------------------------------------------------
+
+export const meFixture = {
+  id: "u-ada",
+  handle: "Ada Lovelace",
+  img_url: "https://cdn.example.com/avatars/ada.png",
+  email: "ada@example.com",
+} satisfies GetMeResponse;
+
+// ---------------------------------------------------------------------------
+// Teams + projects. 2 teams, 3 projects total.
+// ---------------------------------------------------------------------------
+
+export const TEAM_IDS = ["team-1", "team-2"] as const;
+
+export const teamProjectsFixtures: Record<string, GetTeamProjectsResponse> = {
+  "team-1": {
+    name: "Design Systems",
+    projects: [
+      { id: "proj-1", name: "Core Library" },
+      { id: "proj-2", name: "Marketing Site" },
+    ],
+  } satisfies GetTeamProjectsResponse,
+  "team-2": {
+    name: "Mobile",
+    projects: [{ id: "proj-3", name: "iOS App" }],
+  } satisfies GetTeamProjectsResponse,
+};
+
+// ---------------------------------------------------------------------------
+// Project files. 4 files total across projects, including:
+//  - one with thumbnail_url omitted (null-ish),
+//  - two sharing a duplicate name ("Components").
+// ---------------------------------------------------------------------------
+
+export const FILE_KEYS = {
+  components: "fileComponents",
+  tokens: "fileTokens",
+  landing: "fileLanding",
+  componentsDup: "fileComponentsDup",
+} as const;
+
+export const projectFilesFixtures: Record<string, GetProjectFilesResponse> = {
+  "proj-1": {
+    name: "Core Library",
+    files: [
+      {
+        key: FILE_KEYS.components,
+        name: "Components",
+        thumbnail_url: "https://cdn.example.com/thumbs/components.png",
+        last_modified: "2026-01-02T10:00:00Z",
+      },
+      {
+        // thumbnail_url intentionally OMITTED (optional → exercises null path).
+        key: FILE_KEYS.tokens,
+        name: "Tokens",
+        last_modified: "2026-01-03T11:30:00Z",
+      },
+    ],
+  } satisfies GetProjectFilesResponse,
+  "proj-2": {
+    name: "Marketing Site",
+    files: [
+      {
+        key: FILE_KEYS.landing,
+        name: "Landing",
+        thumbnail_url: "https://cdn.example.com/thumbs/landing.png",
+        last_modified: "2026-01-04T09:15:00Z",
+      },
+    ],
+  } satisfies GetProjectFilesResponse,
+  "proj-3": {
+    name: "iOS App",
+    files: [
+      {
+        // DUPLICATE name "Components" (different key) — exercises de-dup later.
+        key: FILE_KEYS.componentsDup,
+        name: "Components",
+        thumbnail_url: "https://cdn.example.com/thumbs/components-ios.png",
+        last_modified: "2026-01-05T14:45:00Z",
+      },
+    ],
+  } satisfies GetProjectFilesResponse,
+};
+
+// ---------------------------------------------------------------------------
+// File responses.
+//  - fileFullFixture: a "full" GetFileResponse (no depth filter).
+//  - fileShallowFixture: depth-2 shaped, 2 pages (3 frames + empty), reused 7.
+// ---------------------------------------------------------------------------
+
+export const fileShallowFixture = {
+  name: "Components",
+  role: "owner",
+  lastModified: "2026-01-02T10:00:00Z",
+  editorType: "figma",
+  thumbnailUrl: "https://cdn.example.com/thumbs/components.png",
+  version: "1001",
+  document: makeDocument(),
+  components: {},
+  componentSets: {},
+  schemaVersion: 0,
+  styles: {},
+} satisfies GetFileResponse;
+
+export const fileFullFixture = {
+  name: "Components",
+  role: "owner",
+  lastModified: "2026-01-02T10:00:00Z",
+  editorType: "figma",
+  // thumbnailUrl intentionally omitted on the full variant.
+  version: "1001",
+  document: makeDocument(),
+  components: {},
+  componentSets: {},
+  schemaVersion: 0,
+  styles: {},
+} satisfies GetFileResponse;
+
+// ---------------------------------------------------------------------------
+// /v1/files/:key/meta
+// ---------------------------------------------------------------------------
+
+export const fileMetaFixture = {
+  file: {
+    name: "Components",
+    folder_name: "Core Library",
+    last_touched_at: "2026-01-02T10:00:00Z",
+    creator: userAda,
+    last_touched_by: userBabbage,
+    thumbnail_url: "https://cdn.example.com/thumbs/components.png",
+    editorType: "figma",
+    role: "owner",
+    version: "1001",
+  },
+} satisfies GetFileMetaResponse;
+
+// ---------------------------------------------------------------------------
+// /v1/files/:key/images — image fills map (2 refs).
+// The mock turns these refs into CDN URLs at request time.
+// ---------------------------------------------------------------------------
+
+export const IMAGE_FILL_REFS = ["ref-aaa", "ref-bbb"] as const;
+
+export const imageFillsFixture = {
+  error: false,
+  status: 200,
+  meta: {
+    images: {
+      "ref-aaa": "https://cdn.example.com/fills/ref-aaa",
+      "ref-bbb": "https://cdn.example.com/fills/ref-bbb",
+    },
+  },
+} satisfies GetImageFillsResponse;
+
+// ---------------------------------------------------------------------------
+// /v1/images/:key — render response shape (the mock builds maps dynamically,
+// but this documents/locks the success shape for tests).
+// ---------------------------------------------------------------------------
+
+export const imagesRenderFixture = {
+  err: null,
+  images: {
+    "1:2": "https://cdn.example.com/render/1-2.pdf",
+    "1:4": "https://cdn.example.com/render/1-4.pdf",
+  },
+} satisfies GetImagesResponse;
