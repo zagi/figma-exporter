@@ -50,7 +50,14 @@ describe("figma-ui constants", () => {
     expect(ui.FIGMA_LOCALE).toBe("en-US");
   });
 
-  it("exposes the soft .fig magic", () => {
+  it("exposes KNOWN_FIG_MAGICS with fig-kiwi and PK-zip entries", () => {
+    const labels = ui.KNOWN_FIG_MAGICS.map((m) => m.label);
+    expect(labels).toContain("fig-kiwi");
+    expect(labels).toContain("PK zip");
+    expect(ui.KNOWN_FIG_MAGICS.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("retains the deprecated FIG_MAGIC constant as 'fig-kiwi' for backward compat", () => {
     expect(ui.FIG_MAGIC).toBe("fig-kiwi");
   });
 });
@@ -114,7 +121,7 @@ describe("figDownloadTimeoutMessage (FIG7)", () => {
 });
 
 // FIG8: .fig byte verification — size floor (>1024), HTML/JSON leading-byte
-// sniff (hard fail), soft fig-kiwi magic (kept with a warning).
+// sniff (hard fail), both known magics pass silently, unknown → soft warn with hex.
 describe("verifyFigBytes (FIG8)", () => {
   const big = (lead: number[]): Uint8Array => {
     const buf = new Uint8Array(2048);
@@ -125,6 +132,9 @@ describe("verifyFigBytes (FIG8)", () => {
     const head = [..."fig-kiwi"].map((c) => c.charCodeAt(0));
     return big(head);
   };
+  // PK\x03\x04 — ZIP local-file header (live-verified 2026-06-11)
+  const pkZip = (): Uint8Array =>
+    big([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x08, 0x08]);
 
   it("rejects a file at/below the 1024-byte floor as too small", () => {
     const r = ui.verifyFigBytes(figKiwi(), 1024);
@@ -150,10 +160,24 @@ describe("verifyFigBytes (FIG8)", () => {
     if (r.ok) expect(r.softWarning).toBeUndefined();
   });
 
-  it("accepts unexpected-magic binary bytes but flags a soft warning (kept)", () => {
-    // Leading byte 0x9a — not '<'/'{', not fig-kiwi → soft warning, still ok.
+  it("accepts PK-zip (0x50 0x4b 0x03 0x04) bytes with NO soft warning", () => {
+    // Live-verified 2026-06-11: modern 'Save local copy' .fig is a ZIP archive.
+    const r = ui.verifyFigBytes(pkZip(), 5000);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.softWarning).toBeUndefined();
+  });
+
+  it("accepts unexpected-magic binary bytes but flags a soft warning with hex preview", () => {
+    // Leading byte 0x9a — not '<'/'{', not fig-kiwi, not PK → soft warning, still ok.
     const r = ui.verifyFigBytes(big([0x9a, 0x00, 0x01]), 5000);
     expect(r.ok).toBe(true);
-    if (r.ok) expect(r.softWarning).toMatch(/unexpected magic/);
+    if (r.ok) {
+      // Message must show hex bytes, not a lossy ASCII decode.
+      expect(r.softWarning).toMatch(/unexpected leading bytes/);
+      expect(r.softWarning).toMatch(/0x9a/);
+      // Must mention known format labels.
+      expect(r.softWarning).toMatch(/fig-kiwi/);
+      expect(r.softWarning).toMatch(/PK zip/);
+    }
   });
 });

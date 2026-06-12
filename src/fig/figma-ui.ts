@@ -84,11 +84,31 @@ export const HEADLESS_WEBGL_ARGS: readonly string[] = [
 ] as const;
 
 /**
- * Expected leading magic bytes of a real `.fig` file ("fig-kiwi", the Kiwi
- * schema container Figma uses). Checked SOFTLY: a mismatch warns but does not
- * fail the download — tightened after the live V2 smoke once the on-the-wire
- * format is confirmed across file versions.
+ * Known leading magic bytes for real `.fig` files. Two container formats exist:
+ *
+ *  - "fig-kiwi" (legacy): the Kiwi schema container, ASCII bytes 66 69 67 2d …
+ *  - PK\x03\x04 (ZIP): modern "Save local copy" output is a ZIP archive.
+ *    Live-verified 2026-06-11: a real account export began `50 4b 03 04 14 00 08 08`.
+ *
+ * Checked SOFTLY: an unknown magic warns but does not fail the download.
  */
+export const KNOWN_FIG_MAGICS: ReadonlyArray<{
+  bytes: readonly number[];
+  label: string;
+}> = [
+  {
+    // "fig-kiwi" in ASCII: 66 69 67 2d 6b 69 77 69
+    bytes: [0x66, 0x69, 0x67, 0x2d, 0x6b, 0x69, 0x77, 0x69],
+    label: "fig-kiwi",
+  },
+  {
+    // ZIP local-file header: PK\x03\x04
+    bytes: [0x50, 0x4b, 0x03, 0x04],
+    label: "PK zip",
+  },
+] as const;
+
+/** @deprecated Use {@link KNOWN_FIG_MAGICS} — kept for backward compat with existing callers. */
 export const FIG_MAGIC = "fig-kiwi";
 
 /**
@@ -146,7 +166,8 @@ export function figDownloadTimeoutMessage(
  * Checks, in order:
  *  1. Size floor: ≤ {@link FIG_MIN_BYTES} → hard fail (likely an error page).
  *  2. Leading byte `<` or `{` → hard fail (HTML / JSON error masquerading as a file).
- *  3. Soft magic: bytes don't start with {@link FIG_MAGIC} → soft warning (kept).
+ *  3. Soft magic: bytes match any entry in {@link KNOWN_FIG_MAGICS} → ok, no warning.
+ *     Unknown leading bytes → soft warning (kept), message shows hex not ascii.
  */
 export function verifyFigBytes(
   head: Uint8Array,
@@ -165,14 +186,26 @@ export function verifyFigBytes(
       error: `fig download is not a binary file (starts with "${firstChar}") — got an HTML/JSON error response`,
     };
   }
-  const magicLen = FIG_MAGIC.length;
-  let magic = "";
-  for (let i = 0; i < magicLen; i++) magic += String.fromCharCode(head[i] ?? 0);
-  if (magic !== FIG_MAGIC) {
-    return {
-      ok: true,
-      softWarning: `unexpected magic "${magic}" (expected "${FIG_MAGIC}") — keeping anyway`,
-    };
+  // Check against all known magics.
+  for (const { bytes } of KNOWN_FIG_MAGICS) {
+    let match = true;
+    for (let i = 0; i < bytes.length; i++) {
+      if ((head[i] ?? -1) !== bytes[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return { ok: true };
   }
-  return { ok: true };
+  // Unknown magic — soft warn with hex preview (not lossy ASCII decode).
+  const knownLabels = KNOWN_FIG_MAGICS.map((m) => m.label).join(", ");
+  const hexPreview = Array.from(head.subarray(0, 4))
+    .map((b) => `0x${b.toString(16).padStart(2, "0")}`)
+    .join(" ");
+  return {
+    ok: true,
+    softWarning:
+      `unexpected leading bytes ${hexPreview} ` +
+      `(known: ${knownLabels}) — keeping the file`,
+  };
 }

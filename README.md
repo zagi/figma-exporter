@@ -248,7 +248,8 @@ pnpm tsx scripts/smoke-fig.ts <fileKeyOrUrl> [--headed]
 ```
 
 This downloads a single `.fig` to a temp directory, asserts the size and leading
-magic bytes (`fig-kiwi`), and exits 0 on success.
+magic bytes, and exits 0 on success. Two container formats are expected and verified:
+`fig-kiwi` (legacy Kiwi schema) and `PK\x03\x04` ZIP archive (current — live-verified 2026-06-11).
 
 ## V2 live smoke
 

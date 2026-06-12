@@ -349,8 +349,6 @@ async function checkFigFiles(
 
     const head = await readFirstBytes(figPath, 8);
     const hex = [...head].map((b) => b.toString(16).padStart(2, "0")).join(" ");
-    const magic = Buffer.from(head).toString("latin1");
-    const isFigKiwi = magic.startsWith("fig-kiwi");
     const startsHtml = head[0] === 0x3c; // '<'
     const startsJson = head[0] === 0x7b; // '{'
 
@@ -362,20 +360,33 @@ async function checkFigFiles(
       continue;
     }
 
-    pass(
-      `${entry.dir}/${relPath}`,
-      `${(s.size / 1024).toFixed(0)} KB; first 8 bytes: ${hex} ("${magic.replace(/[^\x20-\x7e]/g, ".")}")`,
-    );
+    // Detect container format (both are expected/verified).
+    const isFigKiwi =
+      head[0] === 0x66 &&
+      head[1] === 0x69 &&
+      head[2] === 0x67 &&
+      head[3] === 0x2d; // "fig-"
+    const isPkZip =
+      head[0] === 0x50 &&
+      head[1] === 0x4b &&
+      head[2] === 0x03 &&
+      head[3] === 0x04;
+    const containerLabel = isFigKiwi
+      ? "fig-kiwi (legacy)"
+      : isPkZip
+        ? "zip-container (current)"
+        : `unknown (${hex})`;
 
-    if (isFigKiwi) {
-      info(
-        "  ✔ magic is fig-kiwi — if consistently fig-kiwi across your files,\n" +
-          "    TIGHTEN verifyFigBytes in src/fig/playwright.ts to assert this.",
+    if (isFigKiwi || isPkZip) {
+      pass(
+        `${entry.dir}/${relPath}`,
+        `${(s.size / 1024).toFixed(0)} KB — ✔ verified: ${containerLabel}`,
       );
     } else {
+      // Unknown magic — informational, not a failure (soft policy matches verifyFigBytes).
+      pass(`${entry.dir}/${relPath}`, `${(s.size / 1024).toFixed(0)} KB`);
       info(
-        "  ℹ magic is NOT fig-kiwi — informational; the format may differ.\n" +
-          "    If consistently non-fig-kiwi, investigate src/fig/playwright.ts.",
+        `  ⚠ unrecognised container format: first 8 bytes ${hex} — informational, keeping`,
       );
     }
   }
